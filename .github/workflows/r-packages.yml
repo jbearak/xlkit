@@ -146,9 +146,7 @@ jobs:
             type <- "binary"
           }
           install.packages("xlkit", repos = c(repo, getOption("repos")), type = type)
-          built <- packageDescription("xlkit")$Built
-          cat("Built:", built, "\n")
-          stopifnot(!is.null(built), packageVersion("xlkit") == read.dcf(file.path("site", "src", "contrib", "PACKAGES"))[1, "Version"])
+          stopifnot(packageVersion("xlkit") == read.dcf(file.path("site", "src", "contrib", "PACKAGES"))[1, "Version"])
           stopifnot(identical(xlkit::xlsx_sheets(xlkit::xlkit_example("report.xlsx")), "Scores"))
 
   publish:

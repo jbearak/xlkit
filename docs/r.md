@@ -50,8 +50,8 @@ install.packages("xlkit", repos = c(
 ))
 ```
 
-pak uses the same repository once it is in `repos`, so a project whose
-DESCRIPTION imports xlkit installs it with
+On macOS and Windows, pak uses the same repository once it is in
+`repos`, so a project whose DESCRIPTION imports xlkit installs it with
 
 ```r
 options(repos = c(xlkit = "https://jbearak.github.io/xlkit", getOption("repos")))
