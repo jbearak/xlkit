@@ -114,6 +114,11 @@ jobs:
         with:
           name: r-assets
           path: assets
+      # The site as Pages serves it, for publish; made on every run so a
+      # pull request checks it.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
 
   # Installs xlkit from the assembled repository, as a user would from
   # Pages, and only as a binary: macOS and Windows ask for type
@@ -163,15 +168,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: r-site
-          path: site
-      - uses: actions/download-artifact@v8
-        with:
           name: r-assets
           path: assets
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
       - id: deploy
         uses: actions/deploy-pages@v5
       - name: Make the GitHub release
