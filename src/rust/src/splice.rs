@@ -198,6 +198,21 @@ pub(crate) fn is_self_closing(xml: &[u8], start: usize, tag_end: usize) -> bool 
     false
 }
 
+/// `find(xml, open, from, to)` for an opener that starts with `<`.
+///
+/// Worksheet markup is dense in `<` and nearly free of `!` and `?`, so a
+/// search for the opener's second byte usually settles that `[from, to)`
+/// holds no opener at all, faster than a search for the whole opener can.
+/// When the byte is there, the whole opener is searched for from just
+/// before it, so text full of `!` or `?` costs one extra short search.
+/// (After Table Viewer's `index_of_opener()`.)
+fn find_opener(xml: &[u8], open: &[u8], from: usize, to: usize) -> Option<usize> {
+    let to = to.min(xml.len());
+    let after = from.checked_add(1).filter(|&a| a < to)?;
+    let at = after + memchr::memchr(open[1], &xml[after..to])?;
+    find(xml, open, at - 1, to)
+}
+
 /// Comments, CDATA sections and processing instructions in `[from, to)`:
 /// their contents are text, not markup.
 pub(crate) struct Ignorable(Vec<(usize, usize)>);
@@ -206,7 +221,10 @@ impl Ignorable {
     pub(crate) fn new(xml: &[u8], from: usize, to: usize) -> Ignorable {
         let kinds: [(&[u8], &[u8]); 3] =
             [(b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")];
-        let mut next: Vec<Option<usize>> = kinds.iter().map(|k| find(xml, k.0, from, to)).collect();
+        let mut next: Vec<Option<usize>> = kinds
+            .iter()
+            .map(|k| find_opener(xml, k.0, from, to))
+            .collect();
         let mut out: Vec<(usize, usize)> = Vec::new();
         while let Some((k, start)) = next
             .iter()
@@ -223,7 +241,7 @@ impl Ignorable {
             for (j, kind) in kinds.iter().enumerate() {
                 if let Some(s) = next[j] {
                     if s < end {
-                        next[j] = find(xml, kind.0, end, to);
+                        next[j] = find_opener(xml, kind.0, end, to);
                     }
                 }
             }
@@ -263,6 +281,53 @@ pub(crate) fn find_live(
     None
 }
 
+/// A search for the first live `</name>` (whitespace allowed before `>`),
+/// set up once and reused for every element of the same name.
+struct EndTag<'n> {
+    finder: memmem::Finder<'n>,
+}
+
+impl EndTag<'static> {
+    fn new(name: &[u8]) -> EndTag<'static> {
+        let needle = [b"</", name].concat();
+        EndTag {
+            finder: memmem::Finder::new(&needle).into_owned(),
+        }
+    }
+}
+
+impl EndTag<'_> {
+    fn name(&self) -> &[u8] {
+        &self.finder.needle()[2..]
+    }
+
+    /// The `[start, end)` of the first live `</name>` in `[from, to)`.
+    fn find(&self, xml: &[u8], from: usize, ign: &Ignorable, to: usize) -> Option<(usize, usize)> {
+        let to = to.min(xml.len());
+        let mut pos = from;
+        while pos < to {
+            let at = pos + self.finder.find(&xml[pos..to])?;
+            if let Some(e) = ign.end_of(at) {
+                pos = e;
+                continue;
+            }
+            let after = at + self.finder.needle().len();
+            if after < to && xml[after] == b'>' {
+                return Some((at, after + 1));
+            }
+            let mut gt = after;
+            while gt < to && xml[gt] != b'>' {
+                gt += 1;
+            }
+            if gt < to && after < gt && xml[after..gt].iter().all(|&c| is_ws(c)) {
+                return Some((at, gt + 1));
+            }
+            pos = at + 1;
+        }
+        None
+    }
+}
+
 /// The `[start, end)` of the first live `</name>` (whitespace allowed before `>`).
 fn end_tag_after(
     xml: &[u8],
@@ -271,25 +336,11 @@ fn end_tag_after(
     ign: &Ignorable,
     to: usize,
 ) -> Option<(usize, usize)> {
-    let mut needle = b"</".to_vec();
-    needle.extend_from_slice(name);
-    let mut pos = from;
-    while pos < to {
-        let at = find_live(xml, &needle, pos, to, ign)?;
-        let after = at + name.len() + 2;
-        if after < to && xml[after] == b'>' {
-            return Some((at, after + 1));
-        }
-        let mut gt = after;
-        while gt < to && xml[gt] != b'>' {
-            gt += 1;
-        }
-        if gt < to && after < gt && xml[after..gt].iter().all(|&c| is_ws(c)) {
-            return Some((at, gt + 1));
-        }
-        pos = at + 1;
+    let needle = [b"</", name].concat();
+    EndTag {
+        finder: memmem::Finder::new(&needle),
     }
-    None
+    .find(xml, from, ign, to)
 }
 
 /// The qualified name of the tag starting at `start` (after `<`).
@@ -1046,6 +1097,8 @@ pub fn scan_rows(
         cells: HashMap::new(),
         any_formula: false,
     };
+    // Every cell is searched for its end tag, so set the search up once.
+    let mut cell_end: Option<EndTag<'static>> = None;
     let mut pos = from;
     while pos < to {
         let Some((start, name)) = next_by_local(xml, pos, to, &ign, b"row") else {
@@ -1091,7 +1144,11 @@ pub fn scan_rows(
             let (cend, cinner_end) = if is_self_closing(xml, cs, cte) {
                 (cte + 1, cte + 1)
             } else {
-                match end_tag_after(xml, &cname, cte + 1, &ign, close) {
+                if cell_end.as_ref().is_none_or(|t| t.name() != cname) {
+                    cell_end = Some(EndTag::new(&cname));
+                }
+                let end_tag = cell_end.as_ref().expect("set above");
+                match end_tag.find(xml, cte + 1, &ign, close) {
                     Some((ie, e)) => (e, ie),
                     None => break,
                 }
@@ -2112,5 +2169,127 @@ mod tests {
             out,
             "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v><extLst/></c><c r=\"B1\"><v>2</v></c><extLst><ext uri=\"x\"/></extLst></row></sheetData></worksheet>"
         );
+    }
+
+    // A naive search, and the ignorable ranges and end tags as they were
+    // found before the faster searches, to check those against.
+    fn naive_find(xml: &[u8], needle: &[u8], from: usize, to: usize) -> Option<usize> {
+        (from..to.min(xml.len()))
+            .find(|&at| at + needle.len() <= to && xml[at..].starts_with(needle))
+    }
+
+    fn naive_ranges(xml: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+        let kinds: [(&[u8], &[u8]); 3] =
+            [(b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")];
+        let mut out = Vec::new();
+        let mut pos = from;
+        while let Some((start, open, close)) = kinds
+            .iter()
+            .filter_map(|&(o, c)| naive_find(xml, o, pos, to).map(|s| (s, o, c)))
+            .min_by_key(|k| k.0)
+        {
+            let end = naive_find(xml, close, start + open.len(), to)
+                .map_or(to, |c| (c + close.len()).min(to));
+            out.push((start, end));
+            pos = end;
+        }
+        out
+    }
+
+    fn naive_end_tag(
+        xml: &[u8],
+        name: &[u8],
+        from: usize,
+        to: usize,
+        ign: &[(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let needle = [b"</", name].concat();
+        let mut pos = from;
+        while let Some(at) = naive_find(xml, &needle, pos, to) {
+            if let Some(&(_, e)) = ign.iter().find(|&&(s, e)| s <= at && at < e) {
+                pos = e;
+                continue;
+            }
+            let after = at + needle.len();
+            let gt = (after..to).find(|&i| xml[i] == b'>');
+            if let Some(gt) = gt.filter(|&gt| xml[after..gt].iter().all(|&c| is_ws(c))) {
+                return Some((at, gt + 1));
+            }
+            pos = at + 1;
+        }
+        None
+    }
+
+    #[test]
+    fn searches_agree_with_a_naive_search_on_random_bounded_fragments() {
+        let tokens: [&[u8]; 24] = [
+            b"<!--",
+            b"-->",
+            b"<![CDATA[",
+            b"]]>",
+            b"<?",
+            b"?>",
+            b"<!",
+            b"<",
+            b"!",
+            b"?",
+            b"-",
+            b"]",
+            b">",
+            b" ",
+            b"\n",
+            b"x",
+            b"????",
+            b"!!!!",
+            b"</c>",
+            b"</c >",
+            b"</cc>",
+            b"</x:c\t>",
+            b"</c",
+            b"<c r=\"A1\"><v>1</v></c>",
+        ];
+        let mut seed: u32 = 0x2545_f491;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as usize % limit
+        };
+        for _ in 0..20_000 {
+            let mut xml = Vec::new();
+            for _ in 0..random(24) {
+                xml.extend_from_slice(tokens[random(tokens.len())]);
+            }
+            let from = random(xml.len() + 1);
+            let to = from + random(xml.len() - from + 1);
+            for open in [&b"<!--"[..], b"<![CDATA[", b"<?"] {
+                assert_eq!(
+                    find_opener(&xml, open, from, to),
+                    naive_find(&xml, open, from, to),
+                    "{:?} {open:?} [{from}, {to})",
+                    String::from_utf8_lossy(&xml)
+                );
+            }
+            let ign = Ignorable::new(&xml, from, to);
+            let ranges = naive_ranges(&xml, from, to);
+            assert_eq!(
+                ign.0,
+                ranges,
+                "{:?} [{from}, {to})",
+                String::from_utf8_lossy(&xml)
+            );
+            for name in [&b"c"[..], b"x:c", b"cc"] {
+                let reused = EndTag::new(name);
+                let expected = naive_end_tag(&xml, name, from, to, &ranges);
+                let context = format!(
+                    "{:?} {name:?} [{from}, {to})",
+                    String::from_utf8_lossy(&xml)
+                );
+                assert_eq!(reused.find(&xml, from, &ign, to), expected, "{context}");
+                assert_eq!(
+                    end_tag_after(&xml, name, from, &ign, to),
+                    expected,
+                    "{context}"
+                );
+            }
+        }
     }
 }
