@@ -26,13 +26,13 @@ jobs:
   source:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: r-lib/actions/setup-r@v2
       - run: R CMD build --no-build-vignettes .
       - name: The version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: test -f "xlkit_${GITHUB_REF_NAME#v}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: r-source
           path: xlkit_*.tar.gz
@@ -48,7 +48,7 @@ jobs:
       # CRAN's arm64 builds of R run on macOS 11 and later.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # R on Windows links with Rtools' gcc, so the Rust library is built
       # for the GNU target (src/Makevars.win).
       - uses: dtolnay/rust-toolchain@stable
@@ -61,7 +61,7 @@ jobs:
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           extra-packages: any::testthat
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: r-source
           path: source
@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: Rscript -e 'testthat::test_dir("tests/testthat", package = "xlkit", load_package = "installed", stop_on_failure = TRUE)'
       - run: Rscript tools/place-r-binaries.R built out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: r-binary-${{ matrix.os }}
           path: out
@@ -85,11 +85,11 @@ jobs:
     needs: binary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: r-lib/actions/setup-r@v2
         with:
           r-version: release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Assemble the repository
@@ -106,14 +106,19 @@ jobs:
           rversion=$(Rscript -e 'cat(format(getRversion()[, 1:2]))')
           sed -e "s/@VERSION@/$version/g" -e "s/@RVERSION@/$rversion/g" tools/r-repo-index.html > site/index.html
           find site assets -type f | sort
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: r-site
           path: site
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: r-assets
           path: assets
+      # The site as Pages serves it, for publish; made on every run so a
+      # pull request checks it.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
 
   # Installs xlkit from the assembled repository, as a user would from
   # Pages, and only as a binary: macOS and Windows ask for type
@@ -130,7 +135,7 @@ jobs:
         with:
           r-version: release
           use-public-rspm: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: r-site
           path: site
@@ -161,19 +166,12 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: r-site
-          path: site
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: r-assets
           path: assets
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       - name: Make the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
