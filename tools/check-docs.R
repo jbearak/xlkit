@@ -46,7 +46,7 @@ blocks_of <- function(lines, from, to, file) {
     code <- body[!is_out]
     list(code = code, expected = sub("^#> ?", "", body[is_out]), where = sprintf("%s:%d", file, from + s - 1))
   })
-  out <- Filter(function(b) !any(grepl("install.packages|remotes::", b$code)), out)
+  out <- Filter(function(b) !any(grepl("install.packages|remotes::|pak::", b$code)), out)
   # A block of output alone shows what the code block above it prints.
   keep <- rep(TRUE, length(out))
   for (k in seq_along(out)) {

@@ -33,7 +33,40 @@ the xlkit line for the code you already write.
 ## Install
 
 xlkit needs R 4.2 or later on macOS, Windows or Linux. It is not on
-CRAN yet. Install it from GitHub:
+CRAN. Each release is published as an R package repository on GitHub
+Pages, with binaries for macOS (arm64), Windows (x86_64) and Ubuntu
+24.04 (x86_64) for the current R release. On macOS and Windows:
+
+```r
+install.packages("xlkit", repos = c("https://jbearak.github.io/xlkit", "https://cloud.r-project.org"))
+```
+
+On Ubuntu 24.04:
+
+```r
+install.packages("xlkit", repos = c(
+  sprintf("https://jbearak.github.io/xlkit/bin/linux/noble-x86_64/%s", getRversion()[, 1:2]),
+  "https://cloud.r-project.org"
+))
+```
+
+pak uses the same repository once it is in `repos`, so a project whose
+DESCRIPTION imports xlkit installs it with
+
+```r
+options(repos = c(xlkit = "https://jbearak.github.io/xlkit", getOption("repos")))
+pak::local_install_deps()
+```
+
+The releases, with every file, are at
+<https://github.com/jbearak/xlkit/releases>.
+
+With another version of R, on another system, or for the code on
+`main`, xlkit is built from source. On macOS and Windows,
+`install.packages()` from the repository above builds the source
+package when it has no binary for your R; pass `type = "source"` if it
+does not try. On Ubuntu, the source package is in that repository, not
+the Ubuntu one. To build the code on `main`:
 
 ```r
 install.packages("remotes")
@@ -41,7 +74,9 @@ remotes::install_github("jbearak/xlkit")
 ```
 
 Building from source needs a Rust toolchain, because xlkit's reader and
-writer are written in Rust:
+writer are written in Rust, and a connection to the internet, because
+cargo downloads the Rust libraries xlkit is built on (calamine and
+rust_xlsxwriter, among others) from crates.io:
 
 - macOS and Linux: install Rust from <https://rustup.rs>, then restart R.
 - Windows: install [Rtools](https://cran.r-project.org/bin/windows/Rtools/)
@@ -51,8 +86,8 @@ writer are written in Rust:
 If installation stops with `xlkit: building needs cargo`, R cannot find
 Rust: restart R (or your computer) after installing it, and check that
 `Sys.which("cargo")` is not empty. Any other build error: open an issue
-at <https://github.com/jbearak/xlkit/issues> with the output of
-`remotes::install_github("jbearak/xlkit")` and `sessionInfo()`.
+at <https://github.com/jbearak/xlkit/issues> with the output of the
+install command and `sessionInfo()`.
 
 xlkit imports only rlang, tibble, vctrs and hms. It reads and writes
 the labelled columns of haven, labelled, sjlabelled and dtaparser

@@ -44,14 +44,17 @@ response are in [docs/judging](docs/judging/round-3/README.md).
 
 ## Install
 
+On macOS and Windows, with the current R release:
+
 ```r
-install.packages("remotes")
-remotes::install_github("jbearak/xlkit")
+install.packages("xlkit", repos = c("https://jbearak.github.io/xlkit", "https://cloud.r-project.org"))
 ```
 
-R 4.2 or later. Building needs Rust (<https://rustup.rs>); on Windows,
-Rtools as well. See [Install](docs/r.md#install) for each platform and
-what to do when it fails.
+That repository holds binaries for macOS (arm64), Windows (x86_64) and
+Ubuntu 24.04 (x86_64), so nothing is compiled. See
+[Install](docs/r.md#install) for Ubuntu, for other versions of R, which
+build from source with Rust (<https://rustup.rs>), and for what to do
+when it fails. xlkit needs R 4.2 or later.
 
 xlkit reads and writes the labelled columns of haven, labelled,
 sjlabelled and dtaparser, and needs none of them installed.

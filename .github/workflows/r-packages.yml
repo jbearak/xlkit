@@ -1,0 +1,186 @@
+# Binary R packages of xlkit for macOS (arm64), Windows (x86_64) and
+# Linux (Ubuntu 24.04, x86_64), for the current R release.
+#
+# On every pull request, build the source package, build a binary from
+# it on each platform and test it, assemble the CRAN-like repository,
+# and install xlkit from that repository on each platform. On a tag
+# v<version>, also publish: the repository on GitHub Pages, from which
+# install.packages() and pak fetch xlkit without a Rust toolchain, and a
+# GitHub release holding the same files. Pages holds the latest release
+# only; the releases keep every one.
+#
+# Pages must be set to deploy from GitHub Actions (Settings > Pages),
+# and the github-pages environment must allow tags v*.
+#
+# Adapted from dta-parser's .github/workflows/r-packages.yml (GPL-3.0,
+# https://github.com/jbearak/dta-parser); see ACKNOWLEDGEMENTS.md.
+
+name: r-packages
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+      - run: R CMD build --no-build-vignettes .
+      - name: The version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test -f "xlkit_${GITHUB_REF_NAME#v}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-source
+          path: xlkit_*.tar.gz
+
+  binary:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      # CRAN's arm64 builds of R run on macOS 11 and later.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      # R on Windows links with Rtools' gcc, so the Rust library is built
+      # for the GNU target (src/Makevars.win).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::testthat
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-source
+          path: source
+      # Builds the binary from the source package, as a user without the
+      # repository would, and installs it for the tests.
+      - name: Build the binary package
+        shell: bash
+        run: |
+          mkdir built && cd built
+          R CMD INSTALL --build ../source/xlkit_*.tar.gz
+      - name: Test it
+        shell: bash
+        run: Rscript -e 'testthat::test_dir("tests/testthat", package = "xlkit", load_package = "installed", stop_on_failure = TRUE)'
+      - run: Rscript tools/place-r-binaries.R built out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-binary-${{ matrix.os }}
+          path: out
+
+  assemble:
+    needs: binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble the repository
+        run: |
+          mkdir -p site/src/contrib assets
+          cp artifacts/r-source/*.tar.gz site/src/contrib/
+          cp artifacts/r-source/*.tar.gz assets/
+          for d in artifacts/r-binary-*; do
+            cp -R "$d"/repo/. site/
+            cp "$d"/assets/* assets/
+          done
+          Rscript -e 'tools::write_PACKAGES("site/src/contrib", type = "source")'
+          version=$(sed -n 's/^Version: //p' DESCRIPTION)
+          rversion=$(Rscript -e 'cat(format(getRversion()[, 1:2]))')
+          sed -e "s/@VERSION@/$version/g" -e "s/@RVERSION@/$rversion/g" tools/r-repo-index.html > site/index.html
+          find site assets -type f | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-site
+          path: site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-assets
+          path: assets
+
+  # Installs xlkit from the assembled repository, as a user would from
+  # Pages, and only as a binary: macOS and Windows ask for type
+  # "binary", and the Linux repository holds no source package.
+  install:
+    needs: assemble
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-site
+          path: site
+      - name: Install from the repository and read a workbook
+        shell: Rscript {0}
+        run: |
+          site <- paste0("file:///", sub("^/", "", normalizePath("site", winslash = "/")))
+          if (Sys.info()[["sysname"]] == "Linux") {
+            repo <- sprintf("%s/bin/linux/noble-x86_64/%s", site, format(getRversion()[, 1:2]))
+            type <- "source"
+          } else {
+            repo <- site
+            type <- "binary"
+          }
+          install.packages("xlkit", repos = c(repo, getOption("repos")), type = type)
+          built <- packageDescription("xlkit")$Built
+          cat("Built:", built, "\n")
+          stopifnot(!is.null(built), packageVersion("xlkit") == read.dcf(file.path("site", "src", "contrib", "PACKAGES"))[1, "Version"])
+          stopifnot(identical(xlkit::xlsx_sheets(xlkit::xlkit_example("report.xlsx")), "Scores"))
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-site
+          path: site
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-assets
+          path: assets
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Make the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "xlkit ${GITHUB_REF_NAME#v}" \
+            --notes "xlkit ${GITHUB_REF_NAME#v}: the source package, and binaries for macOS (arm64), Windows (x86_64) and Ubuntu 24.04 (x86_64) for the current R release. Install it with install.packages() from https://jbearak.github.io/xlkit; see docs/r.md."
