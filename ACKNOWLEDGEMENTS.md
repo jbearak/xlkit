@@ -1,6 +1,6 @@
 # Acknowledgements
 
-Last updated 2026-11-04.
+Last updated 2026-12-01.
 
 xlkit's design draws on the projects below. The entries record design ideas, which `docs/prior-art.md` describes in detail with citations. Code xlkit has adapted is listed under [Code adapted](#code-adapted), with the files it went into; each of those files says so in a comment.
 
@@ -122,6 +122,13 @@ Copyright holders are given as they appear in each project's LICENSE file at the
 - Adapted: the number-format section splitter, `format_sections()` in `src/spreadsheet-format.ts` (how quotes, `\` escapes, the `_` and `*` padding characters and brackets hide a `;`), in `src/rust/src/format.rs`'s `first_section()`. xlkit's date, time and duration classifier around it is its own.
 - Adapted: the surgical worksheet edit, from `src/xlsx-cell-write.ts` (`apply_cell_edits()`, the namespace-aware structure scan and its refusal rules, `build_cell_xml()`, `apply_utf8_splices()`, `widen_dimension()`), `src/ooxml-worksheet-scan.ts` (the byte scanner: ignorable comment, CDATA and processing-instruction ranges, quote-aware tag ends, end tags with whitespace, rows and cells by local name, canonical cell references) and `src/ooxml-xml.ts` (attribute lexing, `remove_attr()`, entity decoding), in `src/rust/src/splice.rs`. Values arrive typed and styles are chosen by the caller; the rest follows Table Viewer.
 - Copied: the worksheet conformance corpus, `conformance/` at commit 2bd1726 (corpus revision 1.1.0), in `tests/conformance/`, run by `src/rust/src/conformance.rs`.
+
+### dta-parser
+
+- Copyright holder: Jonathan Bearak
+- License: GPL-3.0
+- URL: https://github.com/jbearak/dta-parser
+- Adapted: the release of binary R packages to a CRAN-like repository on GitHub Pages, from `.github/workflows/r-packages.yml`, `scripts/place-r-binaries.R` and `scripts/r-repo-index.html`, in `.github/workflows/r-packages.yml`, `tools/place-r-binaries.R` and `tools/r-repo-index.html`. xlkit builds one package, for the current R release only, and installs it from the assembled repository on every pull request.
 
 ### Howard Hinnant's date algorithms
 
