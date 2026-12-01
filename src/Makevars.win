@@ -6,7 +6,7 @@
 # library is linked.
 TARGET = x86_64-pc-windows-gnu
 LIBDIR = rust/target/$(TARGET)/release
-PKG_LIBS = -L$(LIBDIR) -lxlkit -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll
+PKG_LIBS = -L$(LIBDIR) -lxlkit -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
 
 all: $(SHLIB) rust_clean
 
