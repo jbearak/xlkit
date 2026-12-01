@@ -1097,7 +1097,8 @@ pub fn scan_rows(
         cells: HashMap::new(),
         any_formula: false,
     };
-    // Every cell is searched for its end tag, so set the search up once.
+    // Every cell is searched for its end tag, so keep the search for the
+    // last cell name and set it up again only when the name changes.
     let mut cell_end: Option<EndTag<'static>> = None;
     let mut pos = from;
     while pos < to {
@@ -1144,7 +1145,7 @@ pub fn scan_rows(
             let (cend, cinner_end) = if is_self_closing(xml, cs, cte) {
                 (cte + 1, cte + 1)
             } else {
-                if cell_end.as_ref().is_none_or(|t| t.name() != cname) {
+                if !matches!(&cell_end, Some(t) if t.name() == cname) {
                     cell_end = Some(EndTag::new(&cname));
                 }
                 let end_tag = cell_end.as_ref().expect("set above");
