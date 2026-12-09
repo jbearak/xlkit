@@ -139,33 +139,33 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
 }
 
 /// The largest of the numbers that follow `uniqueCount=` in a tag, with
-/// any spaces around the `=` and any quote; 0 if there is none.
+/// any spaces or control characters around the `=` and any quote; 0 if
+/// there is none. A count is only digits (calamine refuses anything
+/// else), so each is read up to its first other byte, and the scan is
+/// linear.
 fn largest_count(tag: &[u8]) -> u64 {
     let key = b"uniqueCount";
+    let space = |b: u8| b <= b' ';
     let mut most = 0u64;
     let mut at = 0;
     while let Some(i) = tag[at..].windows(key.len()).position(|w| w == key) {
         let mut j = at + i + key.len();
-        at = j;
-        let skip = |j: &mut usize, set: &[u8]| {
-            while *j < tag.len() && set.contains(&tag[*j]) {
-                *j += 1;
-            }
-        };
-        skip(&mut j, b" \t\r\n");
-        if tag.get(j) != Some(&b'=') {
-            continue;
-        }
-        j += 1;
-        skip(&mut j, b" \t\r\n\"'");
-        let mut n = 0u64;
-        while j < tag.len() && !b"\"'".contains(&tag[j]) {
-            if tag[j].is_ascii_digit() {
-                n = n.saturating_mul(10).saturating_add((tag[j] - b'0') as u64);
-            }
+        while j < tag.len() && space(tag[j]) {
             j += 1;
         }
-        most = most.max(n);
+        if tag.get(j) == Some(&b'=') {
+            j += 1;
+            while j < tag.len() && (space(tag[j]) || tag[j] == b'"' || tag[j] == b'\'') {
+                j += 1;
+            }
+            let mut n = 0u64;
+            while j < tag.len() && tag[j].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((tag[j] - b'0') as u64);
+                j += 1;
+            }
+            most = most.max(n);
+        }
+        at = j;
     }
     most
 }
@@ -498,6 +498,10 @@ mod tests {
             largest_count(b"sst uniqueCount=\"99999999999999999999999\""),
             u64::MAX
         );
+        assert_eq!(largest_count(b"sst uniqueCount\x0c=\x0c\"800\""), 800);
+        // A value full of the key is read once, not once per key.
+        let long = format!("sst a=\"{}\"", "uniqueCount=1".repeat(200_000));
+        assert_eq!(largest_count(long.as_bytes()), 1);
     }
 
     use super::*;
