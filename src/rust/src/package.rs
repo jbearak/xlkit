@@ -140,7 +140,7 @@ pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
                     let value = a
                         .normalized_value(XmlVersion::Implicit1_0)
                         .unwrap_or_default();
-                    match a.key.local_name().as_ref() {
+                    match a.key.as_ref() {
                         "name" => name = Some(value.into_owned()),
                         "localSheetId" => scope = value.trim().parse().unwrap_or(-1),
                         _ => {}
