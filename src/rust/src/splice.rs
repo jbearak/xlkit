@@ -1365,6 +1365,25 @@ fn declared_range(r: &str) -> Result<[u32; 4], SpliceError> {
     ])
 }
 
+/// The range in the `ref` of the tag at `[s, e]`: None when it has no
+/// `ref`, refused when it names one whose value cannot be read.
+fn ref_range(xml: &[u8], s: usize, e: usize) -> Result<Option<[u32; 4]>, SpliceError> {
+    if let Some(r) = get_attr(xml, s, e + 1, "ref") {
+        return declared_range(&r).map(Some);
+    }
+    let tag = &xml[s..=e];
+    let named = memmem::find_iter(tag, b"ref").any(|i| {
+        let before = i.checked_sub(1).map(|j| tag[j]);
+        let rest = &tag[i + 3..];
+        let eq = rest.iter().position(|&c| !is_ws(c)).map(|j| rest[j]);
+        before.is_some_and(is_ws) && eq == Some(b'=')
+    });
+    if named {
+        return Err(SpliceError::Refused(Refusal::InvalidRange));
+    }
+    Ok(None)
+}
+
 /// The merged ranges of the first `<mergeCells>`, 0-based, as Table
 /// Viewer's reader finds them.
 pub fn merges(xml: &[u8]) -> Result<Vec<[u32; 4]>, SpliceError> {
@@ -1378,21 +1397,26 @@ pub fn merges(xml: &[u8]) -> Result<Vec<[u32; 4]>, SpliceError> {
         let Some(e) = find_tag_end(xml, s, mc.inner_end) else {
             break;
         };
-        if let Some(r) = get_attr(xml, s, e + 1, "ref") {
-            out.push(declared_range(&r)?);
+        if let Some(r) = ref_range(xml, s, e)? {
+            out.push(r);
         }
         pos = e + 1;
     }
     Ok(out)
 }
 
-/// Shared formulas, array formulas and data tables: (kind, range).
-pub fn grouped(xml: &[u8]) -> Result<Vec<(&'static str, [u32; 4])>, SpliceError> {
+/// Shared formulas, array formulas and data tables in `[from, to)` (the
+/// sheet data): (kind, range).
+pub fn grouped(
+    xml: &[u8],
+    from: usize,
+    to: usize,
+) -> Result<Vec<(&'static str, [u32; 4])>, SpliceError> {
     let mut out = Vec::new();
-    let ign = Ignorable::new(xml, 0, xml.len());
-    let mut pos = 0;
-    while let Some((s, _)) = next_by_local(xml, pos, xml.len(), &ign, b"f") {
-        let Some(e) = find_tag_end(xml, s, xml.len()) else {
+    let ign = Ignorable::new(xml, from, to);
+    let mut pos = from;
+    while let Some((s, _)) = next_by_local(xml, pos, to, &ign, b"f") {
+        let Some(e) = find_tag_end(xml, s, to) else {
             break;
         };
         let kind = match get_attr(xml, s, e + 1, "t").as_deref() {
@@ -1401,8 +1425,10 @@ pub fn grouped(xml: &[u8]) -> Result<Vec<(&'static str, [u32; 4])>, SpliceError>
             Some("dataTable") => Some("dataTable"),
             _ => None,
         };
-        if let (Some(k), Some(r)) = (kind, get_attr(xml, s, e + 1, "ref")) {
-            out.push((k, declared_range(&r)?));
+        if let Some(k) = kind {
+            if let Some(r) = ref_range(xml, s, e)? {
+                out.push((k, r));
+            }
         }
         pos = e + 1;
     }
@@ -1586,7 +1612,8 @@ pub fn apply_edits(
     let bounds = last.keys().fold([u32::MAX, u32::MAX, 0, 0], |b, &(r, c)| {
         [b[0].min(r), b[1].min(c), b[2].max(r), b[3].max(c)]
     });
-    let groups: Vec<_> = grouped(xml)?
+    let sd = st.sheet_data.ok_or(SpliceError::NoSheetData)?;
+    let groups: Vec<_> = grouped(xml, sd.inner_start, sd.inner_end)?
         .into_iter()
         .filter(|(_, g)| overlaps(*g, bounds))
         .collect();
@@ -2320,6 +2347,7 @@ mod tests {
         for bad in [
             "<f t=\"array\" ref=\"A1:\">B1</f>",
             "<f t=\"shared\" si=\"0\" ref=\"A0\">B1</f>",
+            "<f t=\"array\" ref=A1:A2>B1</f>",
         ] {
             let xml = format!("<worksheet><sheetData><row r=\"1\"><c r=\"A1\">{bad}<v>1</v></c></row></sheetData></worksheet>");
             assert_eq!(

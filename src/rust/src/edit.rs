@@ -192,11 +192,9 @@ struct Package {
 impl Package {
     fn open(path: &str) -> Result<Package, Failure> {
         let f = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut zip =
             ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
-        crate::read::check_inflation(&mut zip, file_len)
-            .map_err(|e| Failure::Corrupt(e.message()))?;
+        crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
