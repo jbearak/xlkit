@@ -37,6 +37,7 @@ pub enum Refusal {
     MissingReference,
     InvalidReference,
     InvalidRange,
+    TooDeep,
 }
 
 impl Refusal {
@@ -48,6 +49,7 @@ impl Refusal {
             Refusal::MissingReference => "missing-cell-reference",
             Refusal::InvalidReference => "invalid-cell-reference",
             Refusal::InvalidRange => "invalid-range-reference",
+            Refusal::TooDeep => "elements-nested-too-deeply",
         }
     }
 }
@@ -314,15 +316,15 @@ impl EndTag<'_> {
                 pos = e;
                 continue;
             }
-            let after = at + self.finder.needle().len();
-            if after < to && xml[after] == b'>' {
-                return Some((at, after + 1));
-            }
-            let mut gt = after;
-            while gt < to && xml[gt] != b'>' {
+            // Only whitespace may come before the `>`. Looking for the
+            // next `>` wherever it is and then checking what came before
+            // it would walk the same bytes again for each `</name` short
+            // of a `>`.
+            let mut gt = at + self.finder.needle().len();
+            while gt < to && is_ws(xml[gt]) {
                 gt += 1;
             }
-            if gt < to && after < gt && xml[after..gt].iter().all(|&c| is_ws(c)) {
+            if gt < to && xml[gt] == b'>' {
                 return Some((at, gt + 1));
             }
             pos = at + 1;
@@ -949,6 +951,10 @@ pub struct Structure {
     missing_refusal: Option<Candidate>,
 }
 
+/// The most elements `structure()` follows open at once. A worksheet
+/// Excel writes nests a handful deep.
+const MOST_DEPTH: usize = 256;
+
 /// Find the worksheet's direct `sheetData` and `dimension`, resolving
 /// namespaces with a stack of open elements (Table Viewer's
 /// `scan_worksheet_structure`).
@@ -1103,6 +1109,12 @@ pub fn structure(xml: &[u8]) -> Structure {
             }
         }
         if !is_self_closing(xml, start, tag_end) {
+            // Each open element keeps a frame, so millions nested in a
+            // small file would take gigabytes.
+            if stack.len() >= MOST_DEPTH {
+                consider(&mut out, 0, start, 0, Refusal::TooDeep);
+                break;
+            }
             for (p, ns) in &decl.bindings {
                 scopes
                     .entry(p.clone())
@@ -1569,7 +1581,15 @@ pub fn apply_edits(
             m
         });
     let rows = scan_rows(xml, &st, &|r| by_row.contains_key(&r))?;
-    let groups = grouped(xml)?;
+    // Only groups that reach the written cells' bounding box, so writing
+    // many cells does not check each against every group in the sheet.
+    let bounds = last.keys().fold([u32::MAX, u32::MAX, 0, 0], |b, &(r, c)| {
+        [b[0].min(r), b[1].min(c), b[2].max(r), b[3].max(c)]
+    });
+    let groups: Vec<_> = grouped(xml)?
+        .into_iter()
+        .filter(|(_, g)| overlaps(*g, bounds))
+        .collect();
     for (&(r, c), &i) in last.iter() {
         if let Some(&(kind, g)) = groups.iter().find(|(_, g)| contains(*g, r, c)) {
             // A follower of a shared formula may become a formula of its
@@ -2102,6 +2122,39 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         let tagged = format!("{xml}<x:c/>");
         assert!(needs_body_scan(tagged.as_bytes(), 0, tagged.len()));
+    }
+
+    #[test]
+    fn end_tags_short_of_a_close_are_scanned_once() {
+        // Looking for the next `>` after each `</row` made this quadratic.
+        let xml = format!("<row r=\"1\">{}</row \n>", "</row".repeat(200_000));
+        let ign = Ignorable::new(xml.as_bytes(), 0, xml.len());
+        let started = std::time::Instant::now();
+        let found = EndTag::new(b"row").find(xml.as_bytes(), 0, &ign, xml.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(found, Some((xml.len() - 8, xml.len())));
+        assert_eq!(EndTag::new(b"row").find(b"</rowx>", 0, &ign, 7), None);
+    }
+
+    #[test]
+    fn elements_nested_too_deeply_are_refused() {
+        let deep = |n: usize| {
+            format!(
+                "<worksheet>{}{}<sheetData/></worksheet>",
+                "<x>".repeat(n),
+                "</x>".repeat(n)
+            )
+        };
+        let edit = [Edit {
+            row: 0,
+            col: 0,
+            value: Value::Number(1.0),
+        }];
+        assert!(apply_edits(deep(200).as_bytes(), &edit, &mut KeepStyle).is_ok());
+        assert_eq!(
+            apply_edits(deep(300).as_bytes(), &edit, &mut KeepStyle).err(),
+            Some(SpliceError::Refused(Refusal::TooDeep))
+        );
     }
 
     #[test]

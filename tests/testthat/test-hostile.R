@@ -304,3 +304,13 @@ test_that("a merged range whose ref cannot be read stops the edit", {
   expect_error(write_cells(path, "Births", F9 = 5), "range \\(ref\\) of a merged range or formula cannot be read")
   expect_identical(zip_parts(path), before)
 })
+
+test_that("zip entries that share their bytes are refused before reading or copying", {
+  msg <- "its zip entries overlap"
+  expect_error(read_xlsx(fixture("overlapping-entries.xlsx")), msg)
+  expect_error(xlsx_sheets(fixture("overlapping-entries.xlsx")), msg)
+  path <- temp_copy(fixture("overlapping-entries.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, 1, A2 = 98), msg)
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})

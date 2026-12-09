@@ -205,6 +205,27 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<u64, Failure> {
         return Ok(0); // calamine says why
     };
     check_inflation(&mut zip, file_len)?;
+    // The parts scanned below are unzipped whole. Each is within its own
+    // inflation limit, but many of them could still take long to scan, so
+    // together they may unzip to room for one styles and one shared
+    // strings part at the file's limit.
+    let mut scanned = 0u64;
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index_raw(i) else { continue };
+        let named = f.name().is_ok_and(|n| {
+            let n = n.to_ascii_lowercase();
+            n.ends_with("sharedstrings.xml") || n.ends_with("styles.xml")
+        });
+        if named {
+            scanned = scanned.saturating_add(f.size());
+        }
+    }
+    let budget = inflation_limit(file_len).saturating_mul(2);
+    if scanned > budget {
+        return Err(Failure::Corrupt(format!(
+            "its styles and shared strings parts unzip to more than {budget} bytes"
+        )));
+    }
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
         let named = f
@@ -354,10 +375,28 @@ pub(crate) fn check_inflation<R: std::io::Read + std::io::Seek>(
     file_len: u64,
 ) -> Result<(), Failure> {
     use std::io::Read;
-    let mut starts: Vec<u64> = (0..zip.len())
-        .filter_map(|i| zip.by_index_raw(i).ok().map(|f| f.header_start()))
+    // Each entry's bytes, from its header to the end of its data. Entries
+    // whose bytes overlap are refused: an edit copies each entry, and the
+    // checks below unzip each, so a small file listing one large part
+    // many times over would be copied or unzipped once per listing.
+    let mut spans: Vec<(u64, u64)> = (0..zip.len())
+        .filter_map(|i| {
+            let f = zip.by_index_raw(i).ok()?;
+            let data = f.data_start()?;
+            Some((f.header_start(), data.saturating_add(f.compressed_size())))
+        })
         .collect();
-    starts.sort_unstable();
+    spans.sort_unstable();
+    let directory = zip.central_directory_start();
+    for (k, &(_, end)) in spans.iter().enumerate() {
+        let next = spans.get(k + 1).map_or(directory, |s| s.0);
+        if end > next {
+            return Err(Failure::Corrupt(
+                "its zip entries overlap, so the same bytes would be read as several parts".into(),
+            ));
+        }
+    }
+    let starts: Vec<u64> = spans.iter().map(|s| s.0).collect();
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
         let at = f.header_start();
