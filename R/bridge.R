@@ -79,11 +79,12 @@ workbook_names <- function(path, call) {
   if (!is.null(res$status)) rust_failed(res, path, call)
   n <- length(res$strings) %/% 3
   s <- matrix(res$strings, nrow = 3)
-  d <- matrix(res$ints, nrow = 5)
+  d <- matrix(res$ints, nrow = 6)
   data.frame(
     name = s[1, seq_len(n)], sheet = s[2, seq_len(n)], formula = s[3, seq_len(n)],
     r1 = d[1, seq_len(n)], c1 = d[2, seq_len(n)], r2 = d[3, seq_len(n)], c2 = d[4, seq_len(n)],
     header_rows = d[5, seq_len(n)],
+    scope = d[6, seq_len(n)],
     stringsAsFactors = FALSE
   )
 }
@@ -108,7 +109,8 @@ read_grid <- function(path, sheet, call) {
     kind = bytes[seq_len(n)],
     pad = bytes[n + seq_len(n)],
     num = res$doubles,
-    text = res$strings,
+    # Each distinct text comes once, and each cell says which it holds.
+    text = res$strings[ints[6 + 4 * n_merged + seq_len(n)] + 1L],
     merged = merged
   )
 }

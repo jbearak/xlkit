@@ -23,6 +23,24 @@ code_name <- function(x) {
   ifelse(make.names(x) == x, x, paste0("`", gsub("`", "\\\\`", x), "`"))
 }
 
+# Whether each string has a character an XML file cannot hold: a control
+# character other than tab, newline and carriage return, or U+FFFE or
+# U+FFFF. Such a character in a sheet name or a style would make the
+# workbook unreadable.
+xml_unsafe <- function(x) {
+  vapply(enc2utf8(as.character(x)), function(s) {
+    if (is.na(s)) return(FALSE)
+    cp <- utf8ToInt(s)
+    any(cp < 32L & !cp %in% c(9L, 10L, 13L)) || any(cp %in% c(65534L, 65535L))
+  }, logical(1), USE.NAMES = FALSE)
+}
+
+# `x` without the characters xml_unsafe() looks for.
+xml_safe <- function(x) {
+  cp <- utf8ToInt(enc2utf8(x))
+  intToUtf8(cp[!(cp < 32L & !cp %in% c(9L, 10L, 13L)) & !cp %in% c(65534L, 65535L)])
+}
+
 # Optimal string alignment distance, ignoring case: an edit is an
 # insertion, deletion, substitution or swap of two neighbours.
 edit_distance <- function(a, b) {
@@ -50,11 +68,20 @@ edit_distance <- function(a, b) {
 # The choice closest to `x`, if it is close enough to be a likely typo.
 closest <- function(x, choices) {
   choices <- choices[choices != x]
-  if (length(choices) == 0 || is.na(x) || !nzchar(x)) return(NULL)
+  if (length(choices) == 0 || is.na(x) || !nzchar(x) || nchar(x) > 255) return(NULL)
   same_case <- choices[tolower(choices) == tolower(x)]
   if (length(same_case)) return(same_case[[1]])
-  d <- vapply(choices, edit_distance, numeric(1), b = x, USE.NAMES = FALSE)
   limit <- max(1, min(3, floor(nchar(x) / 3)))
+  # The distance fills a table with a cell for each pair of characters,
+  # which for a workbook's long names would not fit in memory. A choice
+  # whose length differs by more than the limit is never close enough,
+  # and a name longer than Excel's longest defined name (255 characters)
+  # is offered no guess.
+  choices <- choices[!is.na(choices) & abs(nchar(choices) - nchar(x)) <= limit]
+  # Nor is a guess made when there are so many names that comparing them
+  # all would keep R busy.
+  if (length(choices) == 0 || sum(nchar(choices)) * nchar(x) > 1e6) return(NULL)
+  d <- vapply(choices, edit_distance, numeric(1), b = x, USE.NAMES = FALSE)
   if (min(d) > limit) return(NULL)
   choices[[which.min(d)]]
 }

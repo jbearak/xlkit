@@ -186,7 +186,11 @@ struct Package {
 impl Package {
     fn open(path: &str) -> Result<Package, Failure> {
         let f = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-        let zip = ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut zip =
+            ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
+        crate::read::check_inflation(&mut zip, file_len)
+            .map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
@@ -565,6 +569,9 @@ fn read_tables(pkg: &mut Package, sheet_part: &str) -> Result<Vec<Table>, Failur
         let Some(rect) = attr(&tag, "ref").and_then(|r| parse_range(&r)) else {
             continue;
         };
+        if rect[0] > rect[2] || rect[1] > rect[3] {
+            continue;
+        }
         let count = |k: &str, d: u32| {
             attr(&tag, k)
                 .and_then(|v| v.trim().parse().ok())
@@ -576,8 +583,9 @@ fn read_tables(pkg: &mut Package, sheet_part: &str) -> Result<Vec<Table>, Failur
                 .or_else(|| attr(&tag, "name"))
                 .unwrap_or_default(),
             rect,
-            header_rows: count("headerRowCount", 1),
-            totals_rows: count("totalsRowCount", 0),
+            // A table has at most one header row and one totals row.
+            header_rows: count("headerRowCount", 1).min(1),
+            totals_rows: count("totalsRowCount", 0).min(1),
             xml,
             new_rect: None,
             new_names: None,
@@ -794,8 +802,17 @@ fn date_1904(wb: &[u8]) -> bool {
         })
 }
 
-fn find_last(xml: &[u8], needle: &[u8]) -> Option<usize> {
-    memchr::memmem::rfind(xml, needle)
+/// Where a new child of the root element `local` goes (just before its
+/// end tag), and the root's prefix with its colon ("" when it has none),
+/// so the child is in the root's namespace however the file spells it.
+fn root_close(xml: &[u8], local: &[u8]) -> Option<(usize, String)> {
+    let (name, s) = live_elements(xml, local).into_iter().next()?;
+    if s.inner_end == s.end {
+        return None; // closes itself
+    }
+    let name = String::from_utf8_lossy(&name);
+    let prefix = name.rfind(':').map(|i| &name[..=i]).unwrap_or("");
+    Some((s.inner_end, prefix.to_string()))
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -1141,12 +1158,13 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 let new = t.new_rect.unwrap_or(t.rect);
                 let body = t.rect[0] + t.header_rows;
                 let in_table = one_column && r.rect[1] >= new[1] && r.rect[1] <= new[3];
-                let whole = r.rect[0] == body && r.rect[2] == t.rect[2] - t.totals_rows;
+                let whole =
+                    r.rect[0] == body && r.rect[2] == t.rect[2].saturating_sub(t.totals_rows);
                 if in_table && whole && new[2] != t.rect[2] {
                     let nr = [
                         new[0] + t.header_rows,
                         r.rect[1],
-                        new[2] - t.totals_rows,
+                        new[2].saturating_sub(t.totals_rows),
                         r.rect[1],
                     ];
                     let text = format!("{}!{}", r.sheet_text, abs_range(nr));
@@ -1277,18 +1295,19 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             Some(t) if wb_dir == "xl" => t.to_string(),
             _ => format!("/{sheet_part}"),
         };
-        let rel =
-            format!("<Relationship Id=\"{rid}\" Type=\"{WORKSHEET_TYPE}\" Target=\"{target}\"/>");
-        let close = find_last(&new_rels, b"</Relationships>")
+        let (close, p) = root_close(&new_rels, b"Relationships")
             .ok_or_else(|| Failure::Corrupt("its workbook relationships cannot be read".into()))?;
+        let rel = format!(
+            "<{p}Relationship Id=\"{rid}\" Type=\"{WORKSHEET_TYPE}\" Target=\"{target}\"/>"
+        );
         new_rels = splice_bytes(&new_rels, vec![(close, close, rel)]);
         let ct = pkg
             .read("[Content_Types].xml")?
             .ok_or_else(|| Failure::NotWorkbook("it has no [Content_Types].xml".into()))?;
-        let close = find_last(&ct, b"</Types>")
+        let (close, p) = root_close(&ct, b"Types")
             .ok_or_else(|| Failure::Corrupt("its content types cannot be read".into()))?;
         let entry =
-            format!("<Override PartName=\"/{sheet_part}\" ContentType=\"{WORKSHEET_CT}\"/>");
+            format!("<{p}Override PartName=\"/{sheet_part}\" ContentType=\"{WORKSHEET_CT}\"/>");
         content_types = Some(splice_bytes(&ct, vec![(close, close, entry)]));
     }
     match live_elements(&wb, b"calcPr").into_iter().next() {
@@ -1373,7 +1392,7 @@ fn write_package(
 ) -> Result<(), Failure> {
     let io = |e: std::io::Error| Failure::Write(e.to_string());
     let z = |e: zip::result::ZipError| Failure::Write(e.to_string());
-    let file = crate::staging_file(dst).map_err(io)?;
+    let (file, staged) = crate::staging_file(dst).map_err(io)?;
     let mut w = ZipWriter::new(std::io::BufWriter::new(file));
     for i in 0..pkg.zip.len() {
         let f = pkg
@@ -1412,6 +1431,7 @@ fn write_package(
         .into_inner()
         .map_err(|e| Failure::Write(e.to_string()))?;
     file.sync_all().map_err(io)?;
+    staged.keep();
     Ok(())
 }
 
@@ -1501,6 +1521,49 @@ mod tests {
             read(&src, "xl/worksheets/sheet2.xml")
         );
         assert_eq!(read(&dst, "xl/styles.xml"), read(&src, "xl/styles.xml"));
+    }
+
+    #[test]
+    fn a_new_sheet_is_added_to_prefixed_relationships_and_content_types() {
+        let dir = std::env::temp_dir().join(format!("xlkit-edit-pfx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.xlsx").to_string_lossy().into_owned();
+        let src = dir.join("src.xlsx").to_string_lossy().into_owned();
+        let dst = dir.join("dst.xlsx").to_string_lossy().into_owned();
+        package(&plain);
+        // The same package with the workbook's relationships and the
+        // content types in prefixed form, as XML allows.
+        let mut z = ZipArchive::new(File::open(&plain).unwrap()).unwrap();
+        let mut w = ZipWriter::new(File::create(&src).unwrap());
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            let name = f.name().unwrap().into_owned();
+            let mut data = String::new();
+            f.read_to_string(&mut data).unwrap();
+            let data = match name.as_str() {
+                "xl/_rels/workbook.xml.rels" => data
+                    .replace("<Relationships xmlns=", "<pkg:Relationships xmlns:pkg=")
+                    .replace("<Relationship ", "<pkg:Relationship ")
+                    .replace("</Relationships>", "</pkg:Relationships>"),
+                "[Content_Types].xml" => data
+                    .replace("<Types xmlns=", "<ct:Types xmlns:ct=")
+                    .replace("<Default ", "<ct:Default ")
+                    .replace("<Override ", "<ct:Override ")
+                    .replace("</Types>", "</ct:Types>"),
+                _ => data,
+            };
+            w.start_file(name, SimpleFileOptions::default()).unwrap();
+            w.write_all(data.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let p = plan("New", Some("A"), &[0, 0, 1], &[1], &[0], &[5.0]);
+        let p = EditPlan { fmts: &[-1], ..p };
+        edit(&src, &dst, &p).unwrap();
+        let rels = read(&dst, "xl/_rels/workbook.xml.rels");
+        assert!(rels.contains("<pkg:Relationship Id=\"rId4\""), "{rels}");
+        assert!(rels.ends_with("Target=\"worksheets/sheet3.xml\"/></pkg:Relationships>"));
+        let ct = read(&dst, "[Content_Types].xml");
+        assert!(ct.ends_with("<ct:Override PartName=\"/xl/worksheets/sheet3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></ct:Types>"), "{ct}");
     }
 
     #[test]

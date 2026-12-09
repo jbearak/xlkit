@@ -24,7 +24,7 @@ check_edit_path <- function(path, call) {
       i = "xlkit edits .xlsx and .xlsm workbooks."
     ), call = call)
   }
-  full <- path.expand(path)
+  full <- follow_link(path.expand(path), path, call)
   if (dir.exists(full)) rlang::abort(paste0(path, " is a folder, not an .xlsx file."), call = call)
   if (!dir.exists(dirname(full))) {
     rlang::abort(c(
@@ -364,14 +364,17 @@ run_edit <- function(p, parts, path, full, call, src = full) {
   }
   for (m in p$messages) rlang::inform(m)
   tmp <- tempfile(paste0(".", basename(full), "-"), tmpdir = dirname(full), fileext = ".tmp")
-  on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
+  # Rust creates `tmp` only if no file has its name, and removes it if it
+  # fails, so only a file it made is removed here.
   res <- .Call(C_xl_edit, enc2utf8(src), enc2utf8(tmp), parts)
   if (!is.null(res$status)) edit_failed(res, path, p$sheet, call)
+  on.exit(unlink(tmp, expand = FALSE), add = TRUE)
   if (identical(src, full)) {
     move_over(tmp, full, path, call)
   } else {
     # A new workbook is copied to a file created only if none exists, so
     # one another program made in the meantime is never overwritten.
+    new_file_mode(tmp)
     made <- .Call(C_xl_create_new, enc2utf8(tmp), enc2utf8(full))
     if (!is.null(made$status)) {
       rlang::abort(paste0(basename(path), " could not be written: ", made$message, "."), call = call)
@@ -479,8 +482,8 @@ empty_workbook <- function(sheet, full, call) {
                         list(), call)
   tmp <- tempfile(paste0(".", basename(full), "-"), tmpdir = dirname(full), fileext = ".xlsx")
   res <- .Call(C_xl_write, enc2utf8(tmp), plan$parts)
+  # Rust removes `tmp` itself if it made it and then failed.
   if (!is.null(res$status)) {
-    unlink(tmp)
     rlang::abort(paste0(basename(full), " could not be written: ", res$message, "."), call = call)
   }
   tmp

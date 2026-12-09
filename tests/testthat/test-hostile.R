@@ -43,3 +43,79 @@ test_that("writing over a workbook keeps its permissions", {
   write_cells(made, "Sheet1", A1 = 1)
   expect_identical(format(file.mode(made)), "644")
 })
+
+test_that("a table or defined name over the whole sheet is refused, not laid out", {
+  expect_error(
+    read_xlsx(fixture("big-table.xlsx"), range = "Births"),
+    "\"Births\" covers A1:XFD1048576, 17,179,869,184 cells, but only 8 cells of its sheet hold anything"
+  )
+  expect_error(
+    read_xlsx(fixture("big-name.xlsx"), range = "Everything"),
+    "\"Everything\" covers A1:XFD1048576"
+  )
+})
+
+test_that("a shared string shown in many cells is kept once", {
+  df <- read_xlsx(fixture("repeated-string.xlsx"), header = FALSE)
+  long <- paste(c(rep("births", 14286)), collapse = " ")
+  expect_identical(nrow(df), 2000L)
+  expect_true(all(df[[1]] == long))
+})
+
+test_that("a part that unzips to far more than its file holds is refused", {
+  skip_on_cran()
+  expect_error(read_xlsx(fixture("inflated-styles.xlsx")), "xl/styles.xml unzips to more than")
+  expect_error(xlsx_sheets(fixture("inflated-styles.xlsx")), "xl/styles.xml unzips to more than")
+  path <- temp_copy(fixture("inflated-styles.xlsx"))
+  expect_error(write_cells(path, "Sheet1", A2 = 98), "xl/styles.xml unzips to more than")
+})
+
+test_that("a control character in a sheet name, font or format is refused before writing", {
+  path <- temp_xlsx()
+  expect_error(write_xlsx(list("a\001b" = data.frame(births = 1)), path), "has a control character")
+  expect_error(write_xlsx(data.frame(births = 1), path, formats = c(births = "0\001")), "has a control character")
+  expect_error(xl_style(font = "Arial\002"), "has a control character")
+  expect_false(file.exists(path))
+})
+
+test_that("an edit keeps text that looks like an escaped character, and control characters", {
+  path <- temp_xlsx()
+  write_xlsx(data.frame(note = "first"), path)
+  write_cells(path, 1, A3 = "pre_x0041_post", A4 = "a\001b", A5 = "_x0041\001")
+  expect_identical(read_xlsx(path)$note, c("first", "pre_x0041_post", "a\001b", "_x0041\001"))
+})
+
+test_that("writing through a symbolic link changes the file it points to", {
+  skip_on_os("windows")
+  path <- temp_xlsx()
+  write_xlsx(data.frame(births = 120L), path)
+  link <- file.path(tempfile("xlkit-link-"), "link.xlsx")
+  dir.create(dirname(link))
+  file.symlink(path, link)
+  write_cells(link, 1, A3 = 98L)
+  expect_identical(Sys.readlink(link), path)
+  expect_identical(read_xlsx(path)$births, c(120L, 98L))
+  write_xlsx(data.frame(births = 105L), link, replace = TRUE)
+  expect_identical(Sys.readlink(link), path)
+  expect_identical(read_xlsx(path)$births, 105L)
+  # A link, given relative to its folder, to a workbook not made yet.
+  dir <- dirname(link)
+  file.symlink("later.xlsx", file.path(dir, "ahead.xlsx"))
+  write_xlsx(data.frame(births = 120L), file.path(dir, "ahead.xlsx"))
+  expect_identical(Sys.readlink(file.path(dir, "ahead.xlsx")), "later.xlsx")
+  expect_identical(read_xlsx(file.path(dir, "later.xlsx"))$births, 120L)
+  # A loop of links is refused, and left as it was.
+  file.symlink("loop2.xlsx", file.path(dir, "loop1.xlsx"))
+  file.symlink("loop1.xlsx", file.path(dir, "loop2.xlsx"))
+  expect_error(write_xlsx(data.frame(births = 1L), file.path(dir, "loop1.xlsx"), replace = TRUE), "in a loop")
+  expect_identical(Sys.readlink(file.path(dir, "loop1.xlsx")), "loop2.xlsx")
+})
+
+test_that("a guess at a misspelled name skips names of very different length", {
+  long <- strrep("births", 5000)
+  expect_null(xlkit:::closest(long, paste0(long, "x")))
+  expect_null(xlkit:::closest("birth", strrep("b", 30000)))
+  expect_identical(xlkit:::closest("brths", c("births", strrep("b", 30000))), "births")
+  # Nor among so many names that comparing them all would take long.
+  expect_null(xlkit:::closest("brths", c(rep("deaths", 200000), "births")))
+})

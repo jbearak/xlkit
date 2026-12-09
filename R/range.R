@@ -98,9 +98,17 @@ check_limits <- function(r, range, call) {
 }
 
 # Where a table or defined name points: list(sheet, r1, c1, r2, c2).
-resolve_name <- function(name, path, call) {
+# Sheets can each have a name of their own with the same spelling. As in
+# Excel, the one belonging to sheet position `want` is taken, if there is
+# one, and otherwise the workbook's.
+resolve_name <- function(name, path, call, want = NULL) {
   names <- workbook_names(path, call)
   hit <- which(tolower(names$name) == tolower(name))
+  if (length(hit) > 1) {
+    own <- if (!is.null(want)) hit[names$scope[hit] == want - 1L] else integer()
+    global <- hit[names$scope[hit] == -1L]
+    hit <- if (length(own)) own else if (length(global)) global else hit
+  }
   if (length(hit) == 0) {
     msg <- paste0(basename(path), " has no Excel table or defined name ", dquote(name), ".")
     guess <- closest(name, names$name)
@@ -114,7 +122,7 @@ resolve_name <- function(name, path, call) {
   n <- names[hit[[1]], ]
   if (!nzchar(n$formula)) {
     return(list(sheet = n$sheet, r1 = n$r1, c1 = n$c1, r2 = n$r2, c2 = n$c2, form = "cells", text = name,
-                table_header_rows = n$header_rows))
+                table_header_rows = n$header_rows, named = TRUE))
   }
   formula <- sub("^=", "", n$formula)
   r <- tryCatch(parse_range(formula, call = NULL), error = function(e) NULL)
@@ -124,7 +132,15 @@ resolve_name <- function(name, path, call) {
       i = "Give the range as Excel shows it, such as \"B5:F40\"."
     ), call = call)
   }
+  # A name for one cell is that cell, not the block from it to the
+  # sheet's last cell that "B5" means as a `range`.
+  if (identical(r$form, "corner")) {
+    r$r2 <- r$r1
+    r$c2 <- r$c1
+    r$form <- "cells"
+  }
   r$text <- name
+  r$named <- TRUE
   r
 }
 
@@ -206,7 +222,25 @@ resolve_rect <- function(g, r, header, sheet, call) {
     }
     rect[[1]] <- top
   }
+  if (isTRUE(r$named)) too_sparse(rect, g, r$text, call)
   rect
+}
+
+# Refuse a rectangle that a workbook's table or defined name gives when it
+# is far larger than the cells it holds, as the reader refuses a sheet
+# (too_sparse() in src/rust/src/read.rs): past ten million cells, at
+# least one in sixteen must hold something. A small file could otherwise
+# make R set aside room for billions of empty cells.
+too_sparse <- function(rect, g, name, call) {
+  area <- (rect[[3]] - rect[[1]] + 1) * (rect[[4]] - rect[[2]] + 1)
+  filled <- sum(g$kind != 0L)
+  if (area > 1e7 && area > 16 * filled) {
+    rlang::abort(paste0(
+      dquote(name), " covers ", range_text(rect[[1]], rect[[2]], rect[[3]], rect[[4]]), ", ",
+      format(area, big.mark = ",", scientific = FALSE), " cells, but only ",
+      format(filled, big.mark = ",", scientific = FALSE), " cells of its sheet hold anything."
+    ), call = call)
+  }
 }
 
 # The error for header rows below the last row with data in `where`,

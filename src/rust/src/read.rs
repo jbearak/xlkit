@@ -6,7 +6,7 @@
 //! R decides the column types from these.
 
 use crate::format::{classify, Classified, Format, NumberKind};
-use calamine::{Data, Reader, SheetType, Xlsx, XlsxError};
+use calamine::{Data, DataRef, Reader, SheetType, Xlsx, XlsxError};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -96,6 +96,7 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
     let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
         return Ok(()); // calamine says why
     };
+    check_inflation(&mut zip, file_len)?;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
         let named = f
@@ -133,6 +134,56 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
                 _ => {}
             }
             buf.clear();
+        }
+    }
+    Ok(())
+}
+
+/// The most bytes a part of `compressed` bytes may unzip to: 256 MiB, or
+/// beyond that 200 times its compressed size. XML a program writes
+/// shrinks by far less than that, while deflate can expand a byte more
+/// than a thousandfold.
+pub(crate) fn inflation_limit(compressed: u64) -> u64 {
+    (256u64 << 20).max(compressed.saturating_mul(200))
+}
+
+/// Refuse a package with a part that unzips to more than
+/// `inflation_limit()`: a small file could otherwise fill memory with a
+/// single part (styles, the workbook, a sheet) that xlkit or calamine
+/// reads whole. A part is unzipped here, and only as far as the limit,
+/// only when its zip entry says it is that large; the zip reader never
+/// gives more than an entry says. The zip reader does not check a
+/// compressed size, so it is taken as no more than the bytes from the
+/// entry's header to the next entry's, or to the end of the file
+/// (`file_len`).
+pub(crate) fn check_inflation<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    file_len: u64,
+) -> Result<(), Failure> {
+    use std::io::Read;
+    let mut starts: Vec<u64> = (0..zip.len())
+        .filter_map(|i| zip.by_index_raw(i).ok().map(|f| f.header_start()))
+        .collect();
+    starts.sort_unstable();
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index(i) else { continue };
+        let at = f.header_start();
+        let end = starts
+            .get(starts.partition_point(|&s| s <= at))
+            .copied()
+            .unwrap_or(file_len);
+        let limit = inflation_limit(f.compressed_size().min(end.saturating_sub(at)));
+        if f.size() <= limit {
+            continue;
+        }
+        let name = f.name().map(|n| n.into_owned()).unwrap_or_default();
+        let Ok(n) = std::io::copy(&mut f.take(limit + 1), &mut std::io::sink()) else {
+            continue; // the reader says what is wrong with it
+        };
+        if n > limit {
+            return Err(Failure::Corrupt(format!(
+                "its part {name} unzips to more than {limit} bytes, too many for its compressed size"
+            )));
         }
     }
     Ok(())
@@ -206,24 +257,37 @@ pub struct Named {
     pub formula: String,
     /// For a table: first row, first column, last row (above any totals
     /// row), last column, and the number of header rows (0 or 1). Zeros for
-    /// a defined name.
-    pub dims: [i32; 5],
+    /// a defined name. Then, for a defined name, the 0-based position of
+    /// the sheet it belongs to, or -1 for the workbook's; -1 for a table.
+    pub dims: [i32; 6],
 }
 
 pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
     let wb = open(path)?;
-    let mut out: Vec<Named> = wb
-        .defined_names()
+    let defined = wb.defined_names();
+    // Each name's sheet, when the workbook's own list lines up with
+    // calamine's; otherwise every name counts as the workbook's.
+    let scopes = crate::package::defined_name_scopes(path)?;
+    let aligned =
+        scopes.len() == defined.len() && scopes.iter().zip(defined).all(|((a, _), (b, _))| a == b);
+    let mut out: Vec<Named> = defined
         .iter()
-        .map(|(name, formula)| Named {
+        .enumerate()
+        .map(|(i, (name, formula))| Named {
             name: name.clone(),
             sheet: String::new(),
             formula: formula.clone(),
-            dims: [0; 5],
+            dims: [0, 0, 0, 0, 0, if aligned { scopes[i].1 } else { -1 }],
         })
         .collect();
     for t in crate::package::tables(path)? {
         // The body drops a totals row; a table without a header row says so.
+        // A table has at most one of each.
+        let totals = t.totals_rows.clamp(0, 1);
+        let header = t.header_rows.clamp(0, 1);
+        if t.cells[2] - totals < t.cells[0] {
+            continue;
+        }
         out.push(Named {
             name: t.name,
             sheet: t.sheet,
@@ -231,9 +295,10 @@ pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
             dims: [
                 t.cells[0],
                 t.cells[1],
-                t.cells[2] - t.totals_rows.max(0),
+                t.cells[2] - totals,
                 t.cells[3],
-                t.header_rows.max(0),
+                header,
+                -1,
             ],
         });
     }
@@ -253,8 +318,12 @@ pub struct Grid {
     pub pads: Vec<u8>,
     /// The stored number (also for dates, times and logicals); NaN otherwise.
     pub numbers: Vec<f64>,
-    /// The text of text and error cells; empty otherwise.
+    /// Each distinct text once, starting with the empty one.
     pub texts: Vec<String>,
+    /// For each cell, which of `texts` it holds: 0 (empty) unless it is a
+    /// text or error cell. A file can show one long shared string in a
+    /// million cells; keeping it once keeps memory to what the file holds.
+    pub text_ids: Vec<i32>,
     /// Merged ranges as 1-based (first row, first column, last row, last column).
     pub merged: Vec<[i32; 4]>,
 }
@@ -284,6 +353,7 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
         pads: Vec::new(),
         numbers: Vec::new(),
         texts: Vec::new(),
+        text_ids: Vec::new(),
         merged: merged
             .iter()
             .map(|d| {
@@ -303,37 +373,65 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
     // two cells far apart in a small file would otherwise ask for
     // billions of empty ones.
     let mut cache: HashMap<(String, Option<u32>), Classified> = HashMap::new();
-    let mut cells: Vec<((u32, u32), Converted)> = Vec::new();
+    let mut cells: Vec<((u32, u32), Stored)> = Vec::new();
+    let mut ids: HashMap<String, i32> = HashMap::from([(String::new(), 0)]);
     let (mut r0, mut c0, mut r1, mut c1) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut reader = wb.worksheet_cells_reader(sheet).map_err(failure)?;
+    // A shared string's id, by where calamine keeps the string (-1 for
+    // one that is only spaces): a string shown in a million cells is
+    // copied, checked and hashed once, not once per cell.
+    let mut shared: HashMap<(usize, usize), i32> = HashMap::new();
     while let Some(cell) = reader.next_cell().map_err(failure)? {
         let pos = cell.get_position();
-        let value: Data = cell.get_value().clone().into();
-        let converted = convert(
-            &value,
-            |v| {
-                let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
-                match style {
-                    Some(nf) => cache
-                        .entry((nf.format_code.clone(), nf.format_id))
-                        .or_insert_with(|| classify(&nf.format_code, nf.format_id))
-                        .for_value(v),
-                    None => Format {
-                        kind: NumberKind::Number,
-                        pad: 0,
+        let key = match cell.get_value() {
+            DataRef::SharedString(s) => Some((s.as_ptr() as usize, s.len())),
+            _ => None,
+        };
+        let known = key.and_then(|k| shared.get(&k).copied());
+        let stored = match known {
+            Some(-1) => continue,
+            Some(id) => (TEXT, 0, f64::NAN, id),
+            None => {
+                let value: Data = cell.get_value().clone().into();
+                let (kind, pad, number, text) = convert(
+                    &value,
+                    |v| {
+                        let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
+                        match style {
+                            Some(nf) => cache
+                                .entry((nf.format_code.clone(), nf.format_id))
+                                .or_insert_with(|| classify(&nf.format_code, nf.format_id))
+                                .for_value(v),
+                            None => Format {
+                                kind: NumberKind::Number,
+                                pad: 0,
+                            },
+                        }
                     },
+                    is_1904,
+                );
+                if kind == EMPTY {
+                    if let Some(k) = key {
+                        shared.insert(k, -1);
+                    }
+                    continue;
                 }
-            },
-            is_1904,
-        );
-        if converted.0 == EMPTY {
-            continue;
-        }
+                let next = ids.len() as i32;
+                let id = match ids.get(text.as_str()) {
+                    Some(&id) => id,
+                    None => *ids.entry(text).or_insert(next),
+                };
+                if let Some(k) = key {
+                    shared.insert(k, id);
+                }
+                (kind, pad, number, id)
+            }
+        };
         r0 = r0.min(pos.0);
         c0 = c0.min(pos.1);
         r1 = r1.max(pos.0);
         c1 = c1.max(pos.1);
-        cells.push((pos, converted));
+        cells.push((pos, stored));
     }
     drop(reader);
     if cells.is_empty() {
@@ -357,21 +455,25 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
     grid.kinds = vec![EMPTY; n];
     grid.pads = vec![0; n];
     grid.numbers = vec![f64::NAN; n];
-    grid.texts = vec![String::new(); n];
+    grid.text_ids = vec![0; n];
     // Column-major; a cell the file repeats takes its last value.
     for ((r, c), (kind, pad, number, text)) in cells {
         let i = (c - c0) as usize * nrow + (r - r0) as usize;
         grid.kinds[i] = kind;
         grid.pads[i] = pad;
         grid.numbers[i] = number;
-        grid.texts[i] = text;
+        grid.text_ids[i] = text;
+    }
+    grid.texts = vec![String::new(); ids.len()];
+    for (text, id) in ids {
+        grid.texts[id as usize] = text;
     }
     Ok(grid)
 }
 
 /// How many of the cells have positions of their own, counted only when
 /// `area` is large enough for it to matter: a file can repeat a cell.
-fn distinct(cells: &[((u32, u32), Converted)], area: u64) -> u64 {
+fn distinct(cells: &[((u32, u32), Stored)], area: u64) -> u64 {
     if area <= 10_000_000 {
         return cells.len() as u64;
     }
@@ -392,6 +494,10 @@ fn too_sparse(area: u64, filled: u64) -> bool {
 
 /// A cell as R sees it: kind, pad, number and text.
 type Converted = (u8, u8, f64, String);
+
+/// A cell as kept until the grid is laid out: its text as an index into
+/// the distinct texts.
+type Stored = (u8, u8, f64, i32);
 
 /// One cell as (kind, pad, number, text). `format` gives the cell's
 /// number format; it is looked up only for numbers.
@@ -535,7 +641,7 @@ mod tests {
             (3, 2, 8, 5)
         );
         assert_eq!(grid.kinds[0], TEXT);
-        assert_eq!(grid.texts[0], "a");
+        assert_eq!(grid.texts[grid.text_ids[0] as usize], "a");
         assert_eq!(grid.kinds[1], NumberKind::Number as u8);
         assert_eq!(grid.numbers[1], 4.0);
     }
@@ -558,7 +664,10 @@ mod tests {
     #[test]
     fn errors_and_formats() {
         let grid = read_sheet(&fixture("edge.xlsx"), "Errors").unwrap();
-        let texts: Vec<&str> = grid.texts[1..8].iter().map(String::as_str).collect();
+        let texts: Vec<&str> = grid.text_ids[1..8]
+            .iter()
+            .map(|&i| grid.texts[i as usize].as_str())
+            .collect();
         assert_eq!(
             texts,
             ["#N/A", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#NULL!"]
@@ -596,7 +705,7 @@ mod tests {
         let named = names(&path).unwrap();
         let table = named.iter().find(|n| n.name == "BirthsTable").unwrap();
         assert_eq!(table.sheet, "Births 2024");
-        assert_eq!(table.dims, [5, 2, 40, 6, 1]);
+        assert_eq!(table.dims, [5, 2, 40, 6, 1, -1]);
         let regions = named.iter().find(|n| n.name == "RegionList").unwrap();
         assert_eq!(regions.formula, "Regions!$A$1:$C$6");
     }

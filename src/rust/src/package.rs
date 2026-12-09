@@ -103,35 +103,66 @@ fn rels(
     out
 }
 
-/// "B5" as (row, column), 1-based.
-fn cell(s: &str) -> Option<(i32, i32)> {
-    let s = s.trim_start_matches('$');
-    let letters: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits = s[letters.len()..].trim_start_matches('$');
-    if letters.is_empty() || digits.is_empty() {
+/// A table's `ref`, such as "A2:B3", as 1-based `[r1, c1, r2, c2]`: None
+/// unless both corners are on the sheet and in order.
+fn cells(r: &str) -> Option<[i32; 4]> {
+    let [r1, c1, r2, c2] = crate::splice::parse_range(&r.to_ascii_uppercase())?;
+    if r1 > r2 || c1 > c2 {
         return None;
     }
-    let mut col = 0i32;
-    for c in letters.chars() {
-        col = col * 26 + (c.to_ascii_uppercase() as i32 - 'A' as i32 + 1);
-    }
-    Some((digits.parse().ok()?, col))
+    Some([r1 as i32 + 1, c1 as i32 + 1, r2 as i32 + 1, c2 as i32 + 1])
 }
 
-fn cells(r: &str) -> Option<[i32; 4]> {
-    let mut it = r.split(':');
-    let a = cell(it.next()?)?;
-    let b = match it.next() {
-        Some(b) => cell(b)?,
-        None => a,
+/// Each defined name with content, in document order (as calamine lists
+/// them), with the sheet position it belongs to (`localSheetId`), or -1
+/// for one of the whole workbook. calamine drops the position.
+pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
+    let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut zip =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
+    crate::read::check_inflation(&mut zip, file_len)?;
+    let Some(xml) = part(&mut zip, "xl/workbook.xml") else {
+        return Ok(Vec::new());
     };
-    Some([a.0, a.1, b.0, b.1])
+    let mut reader = Reader::from_str(&xml);
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            // calamine reads a self-closing tag as an empty one, and lists
+            // only names that have a `name`.
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "definedName" =>
+            {
+                let mut name = None;
+                let mut scope = -1;
+                for a in e.attributes().flatten() {
+                    let value = a
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default();
+                    match a.key.as_ref() {
+                        "name" => name = Some(value.into_owned()),
+                        "localSheetId" => scope = value.trim().parse().unwrap_or(-1),
+                        _ => {}
+                    }
+                }
+                if let Some(name) = name {
+                    out.push((name, scope));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
+    crate::read::check_inflation(&mut zip, file_len)?;
     let workbook = "xl/workbook.xml";
     let Some(wb_xml) = part(&mut zip, workbook) else {
         return Ok(Vec::new());
@@ -206,5 +237,10 @@ mod tests {
         assert_eq!(cells("A2:B3"), Some([2, 1, 3, 2]));
         assert_eq!(cells("$C$4"), Some([4, 3, 4, 3]));
         assert_eq!(cells("AA10:AB12"), Some([10, 27, 12, 28]));
+        // Off the sheet, out of order, or too long to count.
+        assert_eq!(cells("A1:XFE1"), None);
+        assert_eq!(cells("A1048577"), None);
+        assert_eq!(cells("B2:A1"), None);
+        assert_eq!(cells("AAAAAAAAAAAAAAAAAAAAAAAAAAAA1"), None);
     }
 }

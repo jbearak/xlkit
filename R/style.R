@@ -34,7 +34,10 @@ xl_style <- function(bold = NULL, italic = NULL, underline = NULL, size = NULL, 
     rlang::abort(paste0("`", what, "` must be TRUE, FALSE or NULL."), call = call)
   }
   string <- function(x, what) {
-    if (is.null(x) || (rlang::is_string(x) && nzchar(x))) return(x)
+    if (is.null(x) || (rlang::is_string(x) && nzchar(x) && !xml_unsafe(x))) return(x)
+    if (rlang::is_string(x) && xml_unsafe(x)) {
+      rlang::abort(paste0("`", what, "` has a control character, which Excel cannot store."), call = call)
+    }
     rlang::abort(paste0("`", what, "` must be one string, or NULL."), call = call)
   }
   choice <- function(x, what, choices) {

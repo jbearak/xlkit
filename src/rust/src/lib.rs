@@ -123,8 +123,10 @@ fn failed(status: i32, message: &str) -> XlResult {
 /// Create the temporary file a workbook is written to before it replaces
 /// the real one: only if no file has that name (so not through a link
 /// another user left there), and readable by its owner alone until R gives
-/// it its final permissions.
-pub(crate) fn staging_file(path: &str) -> std::io::Result<std::fs::File> {
+/// it its final permissions. The file is removed again unless `keep()` is
+/// called on the guard, so a failure or panic part way leaves nothing,
+/// and R never removes a file this call did not create.
+pub(crate) fn staging_file(path: &str) -> std::io::Result<(std::fs::File, Staged<'_>)> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -132,7 +134,28 @@ pub(crate) fn staging_file(path: &str) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    Ok((file, Staged { path, keep: false }))
+}
+
+/// Removes a staging file when dropped, unless kept.
+pub(crate) struct Staged<'a> {
+    path: &'a str,
+    keep: bool,
+}
+
+impl Staged<'_> {
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
 }
 
 /// Run `f` on the UTF-8 strings behind `args`, turning failures and panics
@@ -177,7 +200,7 @@ pub extern "C" fn xl_info(path: *const c_char) -> XlResult {
 }
 
 /// Defined names and Excel tables: strings are `name, sheet, formula`
-/// for each; ints are five per name (see `read::Named`).
+/// for each; ints are six per name (see `read::Named`).
 #[no_mangle]
 pub extern "C" fn xl_names(path: *const c_char) -> XlResult {
     run::<read::Failure, _>(&[path], |a| {
@@ -190,15 +213,28 @@ pub extern "C" fn xl_names(path: *const c_char) -> XlResult {
     })
 }
 
-/// Copy `from` to `to`, creating `to` only if it does not exist: the
-/// check and the creation are one step (`create_new`), so a file another
-/// program made is never overwritten. ints is `[1]` when written, `[0]`
-/// when `to` already exists. A copy that fails part way removes `to`.
+/// Give the finished file `from` the name `to` as well, only if no file
+/// has that name: the check and the creation are one step, so a file
+/// another program made is never overwritten. ints is `[1]` when written,
+/// `[0]` when `to` already exists. A hard link makes the whole file
+/// appear at once; where the drive has none, the file is copied to a file
+/// created only if none exists, and a copy that fails part way removes it.
 #[no_mangle]
 pub extern "C" fn xl_create_new(from: *const c_char, to: *const c_char) -> XlResult {
     run::<read::Failure, _>(&[from, to], |a| {
         let mut out = Out::default();
         let io = |e: std::io::Error| read::Failure::Io(e.to_string());
+        match std::fs::hard_link(a[0], a[1]) {
+            Ok(()) => {
+                out.ints.push(1);
+                return Ok(out);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                out.ints.push(0);
+                return Ok(out);
+            }
+            Err(_) => {}
+        }
         let mut dest = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -225,9 +261,9 @@ pub extern "C" fn xl_create_new(from: *const c_char, to: *const c_char) -> XlRes
 }
 
 /// One sheet's used cells (see `read::Grid`): ints are
-/// `[first_row, first_col, nrow, ncol, is_1904, n_merged, merged...]`;
-/// bytes are the kinds then the pads; doubles the numbers; strings the
-/// texts, all column-major.
+/// `[first_row, first_col, nrow, ncol, is_1904, n_merged, merged...,
+/// text ids...]`; bytes are the kinds then the pads; doubles the numbers,
+/// all column-major; strings the distinct texts the ids index from 0.
 #[no_mangle]
 pub extern "C" fn xl_read(path: *const c_char, sheet: *const c_char) -> XlResult {
     run::<read::Failure, _>(&[path, sheet], |a| {
@@ -244,6 +280,7 @@ pub extern "C" fn xl_read(path: *const c_char, sheet: *const c_char) -> XlResult
         for m in &grid.merged {
             out.ints.extend(m);
         }
+        out.ints.extend(grid.text_ids);
         out.bytes = grid.kinds;
         out.bytes.extend(grid.pads);
         out.doubles = grid.numbers;
