@@ -216,17 +216,28 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
             )));
         }
     }
-    let actual = |p: &str| lower.get(&p.to_ascii_lowercase()).cloned();
-    if let Some(root_rels) = actual("_rels/.rels") {
-        let mut target = None;
-        each_element(zip, &root_rels, "Relationship", &["Type", "Target"], |r| {
-            if let [Some(typ), Some(t)] = r.as_slice() {
-                if typ.ends_with("/relationships/officeDocument") {
-                    target = Some(t.clone());
-                }
+    // calamine finds these by any case; xlkit's editor and table reader by
+    // these exact names.
+    for exact in [
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+    ] {
+        if let Some(found) = lower.get(exact) {
+            if found != exact {
+                return Err(Failure::Corrupt(format!(
+                    "its part {found} is not named {exact}, as xlkit reads it"
+                )));
             }
-            true
-        });
+        }
+    }
+    if lower.contains_key("_rels/.rels") {
+        let mut target = None;
+        for (_, typ, t) in strict_rels(zip, "_rels/.rels")? {
+            if typ.ends_with("/relationships/officeDocument") {
+                target = Some(t);
+            }
+        }
         if let Some(t) = target {
             if !t
                 .strip_prefix('/')
@@ -239,23 +250,24 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
             }
         }
     }
-    let Some(workbook) = actual("xl/workbook.xml") else {
+    if !lower.contains_key("xl/workbook.xml") {
         return Ok(()); // calamine says what is wrong
-    };
-    // The names and tables are read from xl/workbook.xml by that name.
-    if workbook != "xl/workbook.xml" {
-        return Err(Failure::Corrupt(format!(
-            "its workbook is the part {workbook}, and xlkit reads only xl/workbook.xml"
-        )));
     }
+    let workbook = "xl/workbook.xml".to_string();
     let mut wb_rels = HashMap::new();
-    if let Some(rels_part) = actual("xl/_rels/workbook.xml.rels") {
-        each_element(zip, &rels_part, "Relationship", &["Id", "Target"], |r| {
-            if let [Some(id), Some(target)] = r.as_slice() {
-                wb_rels.insert(id.clone(), resolve("xl", target).to_ascii_lowercase());
+    if lower.contains_key("xl/_rels/workbook.xml.rels") {
+        for (id, _, target) in strict_rels(zip, "xl/_rels/workbook.xml.rels")? {
+            // calamine keeps the last relationship with an id, and the
+            // editor the first.
+            if wb_rels
+                .insert(id.clone(), resolve("xl", &target).to_ascii_lowercase())
+                .is_some()
+            {
+                return Err(Failure::Corrupt(format!(
+                    "its workbook has two relationships with id \"{id}\""
+                )));
             }
-            true
-        });
+        }
     }
     // Each sheet must have a name and exactly one relationship id, in the
     // relationships namespace: calamine takes the last attribute named
@@ -272,13 +284,27 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
         .by_name(&workbook)
         .map_err(|e| Failure::Corrupt(e.to_string()))?;
     let mut reader = NsReader::from_reader(BufReader::new(entry));
+    calamine_config(reader.config_mut());
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sheet" => {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "sheet" => {
                 let mut name = None;
                 let mut ids = Vec::new();
-                for a in e.attributes().flatten() {
+                let mut attrs = Vec::new();
+                for a in e.attributes() {
+                    match a {
+                        Ok(a) => attrs.push(a),
+                        Err(err) => {
+                            failure = Some(format!("its workbook could not be read: {err}"));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break;
+                }
+                for a in attrs {
                     let (ns, local) = reader.resolver().resolve_attribute(a.key);
                     let value = || {
                         a.normalized_value(XmlVersion::Implicit1_0)
@@ -318,7 +344,11 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
                     }
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                failure = Some(format!("its workbook could not be read: {err}"));
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -327,6 +357,63 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
         Some(m) => Err(Failure::Corrupt(m)),
         None => Ok(()),
     }
+}
+
+/// Read as calamine reads XML.
+fn calamine_config(config: &mut quick_xml::reader::Config) {
+    config.check_end_names = false;
+    config.trim_text(false);
+    config.check_comments = false;
+    config.expand_empty_elements = true;
+}
+
+/// The (Id, Type, Target) of each relationship in a relationships part,
+/// read as calamine reads them: up to the end of the first
+/// `Relationships` element. Anything calamine could read differently, or
+/// not at all, is an error.
+fn strict_rels<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<Vec<(String, String, String)>, Failure> {
+    let bad = |e: String| Failure::Corrupt(format!("its part {name} could not be read: {e}"));
+    let entry = zip.by_name(name).map_err(|e| bad(e.to_string()))?;
+    let mut reader = Reader::from_reader(BufReader::new(entry));
+    calamine_config(reader.config_mut());
+    let mut buf = Vec::new();
+    let mut inside = false;
+    let mut out = Vec::new();
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .map_err(|e| bad(e.to_string()))?
+        {
+            Event::Start(e) if e.local_name().as_ref() == "Relationships" && !inside => {
+                inside = true
+            }
+            Event::End(e) if e.local_name().as_ref() == "Relationships" && inside => break,
+            Event::Start(e) if inside && e.local_name().as_ref() == "Relationship" => {
+                let (mut id, mut typ, mut target) = (String::new(), String::new(), String::new());
+                for a in e.attributes() {
+                    let a = a.map_err(|e| bad(e.to_string()))?;
+                    let value = a
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(|e| bad(e.to_string()))?
+                        .into_owned();
+                    match a.key.as_ref() {
+                        "Id" => id = value,
+                        "Type" => typ = value,
+                        "Target" => target = value,
+                        _ => {}
+                    }
+                }
+                out.push((id, typ, target));
+            }
+            Event::Eof => return Err(bad("it ends before its relationships do".to_string())),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
 }
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
@@ -352,6 +439,13 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     // Each sheet part's relationships, and each table part, are read
     // once, however many sheets or relationships name them: a file can
     // name one large part many thousands of times.
+    let index: HashMap<String, usize> = (0..zip.len())
+        .filter_map(|i| {
+            let f = zip.by_index_raw(i).ok()?;
+            let name = f.name().ok()?.into_owned();
+            Some((name, i))
+        })
+        .collect();
     let mut seen_parts = HashSet::new();
     let mut seen_tables = HashSet::new();
     let mut out = Vec::new();
@@ -359,7 +453,7 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
         let Some((_, sheet_part)) = wb_rels.get(&rid) else {
             continue;
         };
-        let Some(at) = zip.index_for_name(sheet_part) else {
+        let Some(&at) = index.get(sheet_part) else {
             continue;
         };
         if !seen_parts.insert(at) {
@@ -370,7 +464,7 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
             .filter(|(typ, _)| typ.ends_with("/table"))
             .map(|(_, target)| target);
         for target in targets {
-            let Some(at) = zip.index_for_name(&target) else {
+            let Some(&at) = index.get(&target) else {
                 continue;
             };
             if !seen_tables.insert(at) {
@@ -545,7 +639,37 @@ mod tests {
                 wb_rels("worksheets/sheet1.xml", "worksheets/sheet1.xml"),
             ),
         ]);
-        assert!(upper.unwrap().contains("are both the part"));
+        assert!(upper
+            .unwrap()
+            .contains("its part XL/_RELS/workbook.xml.rels is not named"));
+        // Two relationships with one id, an attribute written twice, and a
+        // relationship after the end of the list are refused.
+        let dup_id = check(&[
+            ("xl/workbook.xml", wb.clone()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                wb_rels("worksheets/sheet1.xml", "worksheets/sheet2.xml").replace("rId2", "rId1"),
+            ),
+        ]);
+        assert!(dup_id
+            .unwrap()
+            .contains("two relationships with id \"rId1\""));
+        let twice_attr = check(&[(
+            "xl/workbook.xml",
+            wb.replace(r#"r:id="rId2""#, r#"r:id="rId2" r:id="rId1""#),
+        )]);
+        assert!(twice_attr.unwrap().contains("could not be read"));
+        let after = check(&[
+            (
+                "_rels/.rels",
+                root("xl/workbook.xml").replace(
+                    "</Relationships>",
+                    &format!(r#"</Relationships><Relationship Type="{r}/officeDocument" Target="xl/real.xml"/>"#),
+                ),
+            ),
+            ("xl/workbook.xml", wb.clone()),
+        ]);
+        assert_eq!(after, None);
         let twice = check(&[
             ("xl/workbook.xml", wb.clone()),
             ("XL/workbook.xml", wb.clone()),
@@ -561,7 +685,7 @@ mod tests {
         let cased = check(&[("XL/Workbook.xml", wb)]);
         assert!(cased
             .unwrap()
-            .contains("its workbook is the part XL/Workbook.xml"));
+            .contains("its part XL/Workbook.xml is not named xl/workbook.xml"));
         let slash = check(&[("xl\\workbook.xml", String::new())]);
         assert!(slash.unwrap().contains("has a backslash"));
         // Every sheet has a name and one id, in the relationships namespace.
