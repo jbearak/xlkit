@@ -226,3 +226,66 @@ test_that("read_sheets() reads each sheet once, whatever the range names", {
     fixed = TRUE
   )
 })
+
+test_that("a header or range that stretches a few far cells over the sheet is refused", {
+  path <- temp_xlsx()
+  write_cells(path, "Births", XFD1048576 = 1)
+  expect_error(
+    read_xlsx(path, range = "A1"),
+    "`range = \"A1\"` covers A1:XFD1048576, 17,179,869,184 cells, but only 1 cells of its sheet hold anything"
+  )
+  cells <- stats::setNames(as.list(1:10), paste0(LETTERS[1:10], 1048576))
+  path <- temp_xlsx()
+  do.call(write_cells, c(list(path, "Births"), cells))
+  expect_error(read_xlsx(path, header = 1), "`header = 1` covers A1:J1048576, 10,485,760 cells, but only 10 cells")
+  # Two sheets that each stretch just far enough to pass alone.
+  cells <- stats::setNames(as.list(1:10), paste0(LETTERS[1:10], "600000"))
+  path <- temp_xlsx()
+  do.call(write_cells, c(list(path, "Births"), cells))
+  do.call(write_cells, c(list(path, "Deaths"), cells))
+  expect_identical(dim(read_xlsx(path, "Deaths", header = 1)), c(599999L, 10L))
+  expect_error(
+    read_sheets(path, header = 1),
+    "`header = 1` on the sheets up to this one covers 12,000,000 cells, but only 20 cells of those sheets hold anything"
+  )
+  # Unstretched, the same cells read as they are.
+  expect_identical(dim(read_xlsx(path, header = FALSE)), c(1L, 10L))
+})
+
+test_that("an edit reads a table named many times once", {
+  path <- temp_copy(fixture("repeated-table.xlsx"))
+  write_cells(path, "Births", C5 = 1)
+  expect_identical(read_xlsx(path, "Births", range = "C5", header = FALSE)[[1]], 1L)
+})
+
+test_that("an edit leaves a table its sheet does not list, and refuses one two sheets share", {
+  path <- temp_copy(fixture("stale-table.xlsx"))
+  write_sheet(data.frame(year = 2023, deaths = 39), path, sheet = "Deaths", at = "A1")
+  expect_match(part_text(zip_parts(path), "xl/tables/table1.xml"), 'ref="A1:B3"')
+  expect_identical(dim(read_xlsx(path, range = "BirthsTable")), c(2L, 2L))
+  path <- temp_copy(fixture("two-sheet-table.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_sheet(data.frame(year = 2023, deaths = 39), path, sheet = "Deaths", at = "A1"),
+    "its table part xl/tables/table1.xml belongs to more than one sheet"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("a table whose range is in lower case keeps its header on edit", {
+  path <- temp_copy(fixture("lower-table.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_cells(path, "Births", A1 = "Year"),
+    "A1 is in the header row of Excel table \"BirthsTable\" \\(A1:B3\\)"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("an added sheet's part does not differ from another only in case", {
+  path <- temp_copy(fixture("capital-part.xlsx"))
+  quietly(write_cells(path, "Deaths", A1 = 40))
+  expect_identical(xlsx_sheets(path), c("Births", "Deaths"))
+  expect_true("xl/worksheets/sheet2.xml" %in% names(zip_parts(path)))
+})
+

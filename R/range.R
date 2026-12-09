@@ -201,6 +201,7 @@ resolve_rect <- function(g, r, header, sheet, call, seen = NULL) {
       return(NULL)
     }
     if (!is.na(top)) b[[1]] <- top
+    too_sparse(b, g, paste0("`header = ", deparse_rows(header), "`"), call, seen)
     return(b)
   }
   rect <- switch(r$form,
@@ -241,40 +242,43 @@ resolve_rect <- function(g, r, header, sheet, call, seen = NULL) {
     }
     rect[[1]] <- top
   }
-  if (isTRUE(r$named)) too_sparse(rect, g, r$text, call, seen)
+  label <- if (isTRUE(r$named)) dquote(r$text) else paste0("`range = ", dquote(r$text), "`")
+  too_sparse(rect, g, label, call, seen)
   rect
 }
 
-# Refuse a rectangle that a workbook's table or defined name gives when it
-# is far larger than the cells it holds, as the reader refuses a sheet
-# (too_sparse() in src/rust/src/read.rs): past ten million cells, at
-# least one in sixteen must hold something. A small file could otherwise
-# make R set aside room for billions of empty cells. In read_sheets(),
-# `seen` keeps the cells the names of the sheets read so far cover and
-# hold, and the rule applies to them together, as the reader applies it
-# to the sheets: each of many sheets could have a name just small enough
-# to pass alone.
-too_sparse <- function(rect, g, name, call, seen = NULL) {
+# Refuse a rectangle to read that is far larger than the cells it holds,
+# as the reader refuses a sheet (too_sparse() in src/rust/src/read.rs):
+# past ten million cells, at least one in sixteen must hold something.
+# The rectangle can reach past the cells the reader checked: a table or
+# defined name gives its own, `header = 1` stretches it up to row 1 and
+# `range = "A1"` up and left to A1. A small file could otherwise make R
+# set aside room for billions of empty cells. In read_sheets(), `seen`
+# keeps the cells the sheets read so far cover and hold, and the rule
+# applies to them together, as the reader applies it to the sheets: each
+# of many sheets could stretch just far enough to pass alone. `label`
+# names what gave the rectangle, ready to print.
+too_sparse <- function(rect, g, label, call, seen = NULL) {
   area <- (rect[[3]] - rect[[1]] + 1) * (rect[[4]] - rect[[2]] + 1)
   filled <- sum(g$kind != 0L)
   count <- function(x) format(x, big.mark = ",", scientific = FALSE)
   if (area > 1e7 && area > 16 * filled) {
     rlang::abort(paste0(
-      dquote(name), " covers ", range_text(rect[[1]], rect[[2]], rect[[3]], rect[[4]]), ", ",
+      label, " covers ", range_text(rect[[1]], rect[[2]], rect[[3]], rect[[4]]), ", ",
       count(area), " cells, but only ", count(filled), " cells of its sheet hold anything."
     ), call = call)
   }
   if (is.null(seen)) return(invisible())
-  area <- area + if (is.null(seen$named_area)) 0 else seen$named_area
-  filled <- filled + if (is.null(seen$named_filled)) 0 else seen$named_filled
+  area <- area + if (is.null(seen$rect_area)) 0 else seen$rect_area
+  filled <- filled + if (is.null(seen$rect_filled)) 0 else seen$rect_filled
   if (area > 1e7 && area > 16 * filled) {
     rlang::abort(paste0(
-      dquote(name), " on the sheets up to this one covers ", count(area),
+      label, " on the sheets up to this one covers ", count(area),
       " cells, but only ", count(filled), " cells of those sheets hold anything."
     ), call = call)
   }
-  seen$named_area <- area
-  seen$named_filled <- filled
+  seen$rect_area <- area
+  seen$rect_filled <- filled
 }
 
 # The error for header rows below the last row with data in `where`,
