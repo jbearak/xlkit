@@ -740,6 +740,94 @@ def hostile():
 
     save(wb, os.path.join(FIXTURES, "inflated-styles.xlsx"), inflate)
 
+    # One number format of a mebibyte that 300 cell formats use: a styles
+    # part of a mebibyte, which a reader that gives each cell format its
+    # own copy of the format would turn into 300 MiB, past xlkit's budget.
+    wb = openpyxl.Workbook()
+    wb.active.title = "Sheet1"
+    wb.active["A1"] = 120
+    code = b"0" + b" " * (1 << 20)
+    xfs = b'<xf numFmtId="164" fontId="0" fillId="0" borderId="0"/>' * 300
+
+    def shared_format(name, data):
+        if name == "xl/styles.xml":
+            data = re.sub(rb"<numFmts[^>]*/>|<numFmts.*?</numFmts>", b"", data, flags=re.S)
+            data = data.replace(b"<fonts", b'<numFmts count="1"><numFmt numFmtId="164" formatCode="'
+                                + code + b'"/></numFmts><fonts', 1)
+            data = re.sub(rb'<cellXfs count="\d+">', b'<cellXfs count="301">', data)
+            data = data.replace(b"</cellXfs>", xfs + b"</cellXfs>", 1)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "shared-format.xlsx"), shared_format)
+
+    # Three sheets, each with births counts at two corners of a block of
+    # just under ten million cells: each passes alone, but not together.
+    wb = openpyxl.Workbook()
+    for k in range(3):
+        ws = wb.active if k == 0 else wb.create_sheet()
+        ws.title = f"Births {2021 + k}"
+        ws["A1"] = 120 + k
+        ws["XFD610"] = 98 + k
+    save(wb, os.path.join(FIXTURES, "sparse-sheets.xlsx"))
+
+    # Shared strings of about ten kilobytes, hard to compress, that claim
+    # two million strings: few enough for the part's compressed size, far
+    # more than it holds.
+    import random
+    rng = random.Random(1)
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    noise = "".join(rng.choice(letters) for _ in range(14000)).encode()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["A1"], ws["A2"] = "births", "deaths"
+    sst = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" '
+        b'uniqueCount="2000000"><!--' + noise + b'--><si><t>births</t></si><si><t>deaths</t></si></sst>'
+    )
+    save(wb, os.path.join(FIXTURES, "sst-claim.xlsx"), count, [("xl/sharedStrings.xml", sst)])
+
+    # A workbook whose sheet declares its own namespace prefix.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Births"
+    ws.append(["year", "births"])
+    ws.append([2023, 105])
+
+    def own_prefix(name, data):
+        if name == "xl/workbook.xml":
+            old = b'<sheet name="Births"'
+            assert old in data
+            data = data.replace(old, b'<x:sheet xmlns:x="http://schemas.openxmlformats.org/'
+                                b'spreadsheetml/2006/main" name="Births"')
+            data = re.sub(rb"<calcPr[^>]*/>", b"", data)
+            data = data.replace(b"<sheets>", b'<x:sheets xmlns:x="http://schemas.openxmlformats.org/'
+                                b'spreadsheetml/2006/main">').replace(b"</sheets>", b"</x:sheets>")
+        return data
+
+    save(wb, os.path.join(FIXTURES, "sheet-prefix.xlsx"), own_prefix)
+
+    # A formula on one sheet, births on another, and a calculation chain
+    # relationship that points at the births sheet.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Total"
+    ws["A1"] = "=SUM(Births!B2:B3)"
+    births = wb.create_sheet("Births")
+    births.append(["year", "births"])
+    births.append([2022, 98])
+    births.append([2023, 105])
+
+    def chain(name, data):
+        if name == "xl/_rels/workbook.xml.rels":
+            data = data.replace(b"</Relationships>", (
+                b'<Relationship Id="rIdChain" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/calcChain" Target="worksheets/sheet2.xml"/></Relationships>'))
+        return data
+
+    save(wb, os.path.join(FIXTURES, "chain-target.xlsx"), chain)
+
     # A workbook part whose zip entry says it is a pebibyte when unzipped
     # (in a ZIP64 extra field), though it is a few hundred bytes.
     wb = openpyxl.Workbook()

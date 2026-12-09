@@ -33,6 +33,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const CALC_CHAIN_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml";
 const STRICT_REL_NS: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 const WORKSHEET_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
@@ -328,6 +331,55 @@ fn sheets(wb: &[u8]) -> Vec<SheetEntry> {
 fn prefix(qname: &[u8]) -> String {
     let q = String::from_utf8_lossy(qname);
     q.find(':').map(|i| q[..=i].to_string()).unwrap_or_default()
+}
+
+/// Where the document's root element starts: the first tag that is not
+/// the XML declaration, a processing instruction, a comment or a DOCTYPE.
+fn first_element(xml: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    loop {
+        i += xml[i..].iter().position(|&b| b == b'<')?;
+        let rest = &xml[i..];
+        let end = if rest.starts_with(b"<!--") {
+            memchr::memmem::find(rest, b"-->")? + 3
+        } else if rest.starts_with(b"<?") || rest.starts_with(b"<!") {
+            rest.iter().position(|&b| b == b'>')? + 1
+        } else {
+            return Some(i);
+        };
+        i += end;
+    }
+}
+
+/// The namespace declarations on a tag, as (attribute, value). An element
+/// written beside it with the same prefix carries them too: a prefix the
+/// tag declares for itself is not bound outside it.
+fn ns_decls(tag: &str) -> Vec<(String, String)> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(tag);
+    let (Ok(Event::Start(e)) | Ok(Event::Empty(e))) = reader.read_event() else {
+        return Vec::new();
+    };
+    e.attributes()
+        .flatten()
+        .filter_map(|a| {
+            let key = a.key.as_ref().to_string();
+            (key == "xmlns" || key.starts_with("xmlns:")).then(|| {
+                let v = a
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .unwrap_or_default();
+                (key, v.into_owned())
+            })
+        })
+        .collect()
+}
+
+/// The declarations as attribute text, each after a space.
+fn decls_text(decls: &[(String, String)]) -> String {
+    decls
+        .iter()
+        .map(|(k, v)| format!(" {k}=\"{}\"", encode_attr(v)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -683,48 +735,48 @@ struct ChartRef {
     rect: [u32; 4],
 }
 
-type Chart = (String, Vec<u8>, Vec<ChartRef>);
-
-fn charts(pkg: &mut Package) -> Result<Vec<Chart>, Failure> {
-    let parts: Vec<String> = pkg
-        .names
+/// The chart parts. Each is read by `chart()` when it is looked at, and
+/// let go after: a workbook may have many, which together would take far
+/// more memory than any one.
+fn chart_parts(pkg: &Package) -> Vec<String> {
+    pkg.names
         .iter()
         .filter(|n| n.starts_with("xl/charts/") && n.ends_with(".xml") && !n.contains("/_rels/"))
         .cloned()
-        .collect();
-    let mut out = Vec::new();
-    for part in parts {
-        let Some(xml) = pkg.read(&part)? else {
+        .collect()
+}
+
+/// The ranges a chart part's formulas refer to.
+fn chart(pkg: &mut Package, part: &str) -> Result<Option<Vec<ChartRef>>, Failure> {
+    let Some(xml) = pkg.read(part)? else {
+        return Ok(None);
+    };
+    let mut refs = Vec::new();
+    for (_, s) in live_elements(&xml, b"f") {
+        let raw = String::from_utf8_lossy(&xml[s.inner_start..s.inner_end]);
+        let text = splice::decode_xml(&raw);
+        let Some(bang) = text.rfind('!') else {
             continue;
         };
-        let mut refs = Vec::new();
-        for (_, s) in live_elements(&xml, b"f") {
-            let raw = String::from_utf8_lossy(&xml[s.inner_start..s.inner_end]);
-            let text = splice::decode_xml(&raw);
-            let Some(bang) = text.rfind('!') else {
-                continue;
-            };
-            let sheet_text = text[..bang].to_string();
-            let quoted =
-                sheet_text.len() >= 2 && sheet_text.starts_with('\'') && sheet_text.ends_with('\'');
-            let sheet = if quoted {
-                sheet_text[1..sheet_text.len() - 1].replace("''", "'")
-            } else {
-                sheet_text.clone()
-            };
-            let Some(rect) = parse_range(&text[bang + 1..]) else {
-                continue;
-            };
-            refs.push(ChartRef {
-                span: s,
-                sheet_text,
-                sheet,
-                rect,
-            });
-        }
-        out.push((part, xml, refs));
+        let sheet_text = text[..bang].to_string();
+        let quoted =
+            sheet_text.len() >= 2 && sheet_text.starts_with('\'') && sheet_text.ends_with('\'');
+        let sheet = if quoted {
+            sheet_text[1..sheet_text.len() - 1].replace("''", "'")
+        } else {
+            sheet_text.clone()
+        };
+        let Some(rect) = parse_range(&text[bang + 1..]) else {
+            continue;
+        };
+        refs.push(ChartRef {
+            span: s,
+            sheet_text,
+            sheet,
+            rect,
+        });
     }
-    Ok(out)
+    Ok(Some(refs))
 }
 
 /// "$B$2:$B$13"
@@ -829,6 +881,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     let mut changed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut added: Vec<(String, Vec<u8>)> = Vec::new();
     let mut deleted: HashSet<String> = HashSet::new();
+    let mut spliced: BTreeMap<String, Vec<(usize, usize, String)>> = BTreeMap::new();
 
     // The workbook part, from the package relationships.
     let root_rels = pkg
@@ -1147,7 +1200,10 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     // (chart part, piece, first row, last row) -> (sheet as written, columns).
     type Key = (String, usize, u32, u32);
     let mut mismatched: BTreeMap<Key, (String, u32, u32)> = BTreeMap::new();
-    for (part, xml, refs) in charts(&mut pkg)? {
+    for part in chart_parts(&pkg) {
+        let Some(refs) = chart(&mut pkg, &part)? else {
+            continue;
+        };
         let mut sp = Vec::new();
         for r in refs.iter().filter(|r| same_name(&r.sheet, plan.sheet)) {
             let one_column = r.rect[1] == r.rect[3];
@@ -1191,8 +1247,10 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 }
             }
         }
+        // Only the splices are kept; the part is read again as it is
+        // written, so no more than one chart is in memory at a time.
         if !sp.is_empty() {
-            changed.insert(part, splice_bytes(&xml, sp));
+            spliced.insert(part, sp);
         }
     }
     let mut messages: Vec<[String; 3]> = Vec::new();
@@ -1243,30 +1301,71 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 (0, el.inner_end)
             }
         };
-        let qname = sheet_list
-            .first()
+        // The new sheet is written like the one it follows.
+        let beside = after
+            .or(sheet_list.len().checked_sub(1))
+            .map(|i| &sheet_list[i]);
+        let qname = beside
             .map(|s| String::from_utf8_lossy(&s.qname).into_owned())
             .unwrap_or_else(|| "sheet".into());
+        let decls = beside
+            .map(|s| ns_decls(&tag_text(&wb, &s.span)))
+            .unwrap_or_default();
         let root_tag = live_elements(&wb, b"workbook")
             .into_iter()
             .next()
             .map(|(_, s)| tag_text(&wb, &s))
             .unwrap_or_default();
-        let r_prefix = root_tag.split_whitespace().find_map(|a| {
-            let (k, v) = a.split_once('=')?;
-            let v = v.trim_end_matches(['>', '/']).trim_matches(['"', '\'']);
+        // A prefix bound to the relationships namespace where the new
+        // sheet goes, by the root, `sheets` or the sheet beside it, the
+        // nearest first; or else one declared on the new sheet.
+        let sheets_tag = live_elements(&wb, b"sheets")
+            .into_iter()
+            .next()
+            .map(|(_, s)| tag_text(&wb, &s))
+            .unwrap_or_default();
+        let mut scope = ns_decls(&root_tag);
+        scope.extend(ns_decls(&sheets_tag));
+        scope.extend(decls.iter().cloned());
+        let bound = |p: &str| {
+            let key = format!("xmlns:{p}");
+            scope
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        let r_prefix = scope.iter().rev().find_map(|(k, _)| {
             let p = k.strip_prefix("xmlns:")?;
-            (v == REL_NS || v == STRICT_REL_NS).then(|| p.to_string())
+            matches!(bound(p), Some(REL_NS) | Some(STRICT_REL_NS)).then(|| p.to_string())
         });
         let rattr = match r_prefix {
             Some(p) => format!("{p}:id=\"{rid}\""),
-            None => format!("xmlns:r=\"{REL_NS}\" r:id=\"{rid}\""),
+            None => {
+                // A prefix that appears nowhere in the workbook part, so it
+                // cannot rebind one in use.
+                let text = String::from_utf8_lossy(&wb);
+                let p = (0..)
+                    .map(|n| {
+                        if n == 0 {
+                            "r".to_string()
+                        } else {
+                            format!("xlkr{n}")
+                        }
+                    })
+                    .find(|p| {
+                        !text.contains(&format!("{p}:")) && !text.contains(&format!("xmlns:{p}"))
+                    })
+                    .unwrap_or_default();
+                format!("xmlns:{p}=\"{REL_NS}\" {p}:id=\"{rid}\"")
+            }
         };
         wb_sp.push((
             at,
             at,
             format!(
-                "<{qname} name=\"{}\" sheetId=\"{sheet_id}\" {rattr}/>",
+                "<{qname}{} name=\"{}\" sheetId=\"{sheet_id}\" {rattr}/>",
+                decls_text(&decls),
                 encode_attr(plan.sheet)
             ),
         ));
@@ -1336,12 +1435,17 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 .map(|(_, s)| s.end)
                 .max()
                 .ok_or_else(|| Failure::Corrupt("its workbook part lists no sheets".into()))?;
-            let p = live_elements(&wb, b"sheets")
+            // Written like `sheets`, which it follows.
+            let (p, decls) = live_elements(&wb, b"sheets")
                 .into_iter()
                 .next()
-                .map(|(q, _)| prefix(&q))
+                .map(|(q, s)| (prefix(&q), ns_decls(&tag_text(&wb, &s))))
                 .unwrap_or_default();
-            wb_sp.push((at, at, format!("<{p}calcPr fullCalcOnLoad=\"1\"/>")));
+            wb_sp.push((
+                at,
+                at,
+                format!("<{p}calcPr{} fullCalcOnLoad=\"1\"/>", decls_text(&decls)),
+            ));
         }
     }
     if !wb_sp.is_empty() {
@@ -1349,26 +1453,118 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         changed.insert(wb_part.clone(), wb);
     }
 
-    // The calculation chain may list formulas that are gone.
+    // The calculation chain may list formulas that are gone. It is removed
+    // only when laid out as Excel writes it: one relationship of that type,
+    // to calcChain.xml beside the workbook part, that no other relationship
+    // could also name; and one Override that could name it, a child of
+    // Types in the content-types namespace, with the calcChain type.
+    // Anything else is left as it is.
     if outcome.removed_formula {
-        if let Some(chain) = rel_list.iter().find(|r| r.typ.ends_with("/calcChain")) {
+        let expected = if wb_dir.is_empty() {
+            "calcChain.xml".to_string()
+        } else {
+            format!("{wb_dir}/calcChain.xml")
+        };
+        let mentions = |t: &str| t.to_ascii_lowercase().contains("calcchain");
+        // Every relationship tag as written: each must have an Id and a
+        // Target, and the chain's must be the only one whose Target or
+        // Type mentions a calculation chain.
+        let tags: Vec<String> = live_elements(&wb_rels, b"Relationship")
+            .into_iter()
+            .map(|(_, s)| tag_text(&wb_rels, &s))
+            .collect();
+        let well_formed = tags
+            .iter()
+            .all(|t| attr(t, "Id").is_some() && attr(t, "Target").is_some());
+        let mentioning = tags
+            .iter()
+            .filter(|t| {
+                [attr(t, "Target"), attr(t, "Type")]
+                    .iter()
+                    .flatten()
+                    .any(|v| mentions(v))
+            })
+            .count();
+        let chains: Vec<&Rel> = rel_list
+            .iter()
+            .filter(|r| r.typ.ends_with("/calcChain"))
+            .collect();
+        // As a last check on the parsing above, the raw bytes: the chain's
+        // relationship mentions it twice (Type and Target), and so does its
+        // Override (PartName and ContentType). Any other mention, however
+        // malformed, keeps the chain.
+        let count = |xml: &[u8]| {
+            xml.to_ascii_lowercase()
+                .windows(b"calcchain".len())
+                .filter(|w| w == b"calcchain")
+                .count()
+        };
+        let chain = match chains.as_slice() {
+            [c] if well_formed
+                && mentioning == 1
+                && count(&wb_rels) == 2
+                && !c.external
+                && c.target == expected =>
+            {
+                Some(*c)
+            }
+            _ => None,
+        };
+        if chain.is_some() && content_types.is_none() {
+            content_types = pkg.read("[Content_Types].xml")?;
+        }
+        let entry = content_types
+            .as_ref()
+            .filter(|_| chain.is_some())
+            .and_then(|ct| {
+                let named: Vec<(Vec<u8>, splice::Span)> = live_elements(ct, b"Override")
+                    .into_iter()
+                    .filter(|(_, s)| {
+                        attr(&tag_text(ct, s), "PartName").is_some_and(|n| mentions(&n))
+                    })
+                    .collect();
+                let [(q, s)] = named.as_slice() else {
+                    return None;
+                };
+                let tag = tag_text(ct, s);
+                // Types is the document's root, and the Override its child.
+                let types: Vec<_> = live_elements(ct, b"Types");
+                let root_start = first_element(ct);
+                let child = matches!(types.as_slice(), [(_, t)] if Some(t.start) == root_start)
+                    && element_children(ct, b"Types").iter().any(|(_, c)| c == s);
+                let key = match prefix(q).strip_suffix(':') {
+                    Some(p) => format!("xmlns:{p}"),
+                    None => "xmlns".into(),
+                };
+                let root = live_elements(ct, b"Types")
+                    .into_iter()
+                    .next()
+                    .map(|(_, r)| ns_decls(&tag_text(ct, &r)))
+                    .unwrap_or_default();
+                let in_ns = ns_decls(&tag)
+                    .iter()
+                    .chain(root.iter())
+                    .find(|(k, _)| *k == key)
+                    .is_some_and(|(_, v)| v == CT_NS);
+                let ok = child
+                    && count(ct) == 2
+                    && in_ns
+                    && attr(&tag, "PartName").as_deref() == Some(format!("/{expected}").as_str())
+                    && attr(&tag, "ContentType").as_deref() == Some(CALC_CHAIN_TYPE);
+                ok.then_some(*s)
+            });
+        if let (Some(chain), Some(s)) = (chain, entry) {
             deleted.insert(chain.target.clone());
-            if let Some(r) = rels(&new_rels, &wb_dir).iter().find(|r| r.id == chain.id) {
+            // New relationships go after the old ones, so the chain's keeps
+            // its place.
+            if let Some(r) = rels(&new_rels, &wb_dir)
+                .iter()
+                .find(|r| r.span == chain.span)
+            {
                 new_rels = splice_bytes(&new_rels, vec![(r.span.start, r.span.end, String::new())]);
             }
-            let ct = match content_types.take() {
-                Some(c) => Some(c),
-                None => pkg.read("[Content_Types].xml")?,
-            };
-            if let Some(ct) = ct {
-                let name = format!("/{}", chain.target);
-                let hit = live_elements(&ct, b"Override").into_iter().find(|(_, s)| {
-                    attr(&tag_text(&ct, s), "PartName").as_deref() == Some(name.as_str())
-                });
-                content_types = Some(match hit {
-                    Some((_, s)) => splice_bytes(&ct, vec![(s.start, s.end, String::new())]),
-                    None => ct,
-                });
+            if let Some(ct) = content_types.take() {
+                content_types = Some(splice_bytes(&ct, vec![(s.start, s.end, String::new())]));
             }
         }
     }
@@ -1379,7 +1575,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         changed.insert("[Content_Types].xml".into(), ct);
     }
 
-    write_package(&mut pkg, dst, &changed, &added, &deleted)?;
+    write_package(&mut pkg, dst, &changed, &spliced, &added, &deleted)?;
     Ok(Edited { charts: messages })
 }
 
@@ -1387,6 +1583,7 @@ fn write_package(
     pkg: &mut Package,
     dst: &str,
     changed: &BTreeMap<String, Vec<u8>>,
+    spliced: &BTreeMap<String, Vec<(usize, usize, String)>>,
     added: &[(String, Vec<u8>)],
     deleted: &HashSet<String>,
 ) -> Result<(), Failure> {
@@ -1406,20 +1603,30 @@ fn write_package(
         if deleted.contains(&name) {
             continue;
         }
-        match changed.get(&name) {
-            Some(data) => {
-                let mut opts = SimpleFileOptions::default()
-                    .compression_method(CompressionMethod::Deflated)
-                    .large_file(data.len() as u64 >= u32::MAX as u64);
-                if let Some(t) = f.last_modified() {
-                    opts = opts.last_modified_time(t);
-                }
-                drop(f);
-                w.start_file(name, opts).map_err(z)?;
-                w.write_all(data).map_err(io)?;
-            }
-            None => w.raw_copy_file(f).map_err(z)?,
+        let modified = f.last_modified();
+        let read_again;
+        let data: &[u8] = if let Some(data) = changed.get(&name) {
+            drop(f);
+            data
+        } else if let Some(sp) = spliced.get(&name) {
+            drop(f);
+            let xml = pkg
+                .read(&name)?
+                .ok_or_else(|| Failure::Corrupt(format!("its part {name} cannot be read")))?;
+            read_again = splice_bytes(&xml, sp.clone());
+            &read_again
+        } else {
+            w.raw_copy_file(f).map_err(z)?;
+            continue;
+        };
+        let mut opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(data.len() as u64 >= u32::MAX as u64);
+        if let Some(t) = modified {
+            opts = opts.last_modified_time(t);
         }
+        w.start_file(name, opts).map_err(z)?;
+        w.write_all(data).map_err(io)?;
     }
     for (name, data) in added {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -1521,6 +1728,78 @@ mod tests {
             read(&src, "xl/worksheets/sheet2.xml")
         );
         assert_eq!(read(&dst, "xl/styles.xml"), read(&src, "xl/styles.xml"));
+    }
+
+    /// `package()` with a formula in B!A1 and a calculation chain, with
+    /// `rels` and `types` added at the end of the workbook relationships
+    /// and of the content types.
+    fn chain_package(path: &str, rels: &str, types: &str) {
+        let plain = format!("{path}.plain");
+        package(&plain);
+        let mut z = ZipArchive::new(File::open(&plain).unwrap()).unwrap();
+        let mut w = ZipWriter::new(File::create(path).unwrap());
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            let name = f.name().unwrap().into_owned();
+            let mut data = String::new();
+            f.read_to_string(&mut data).unwrap();
+            let data = match name.as_str() {
+                "xl/_rels/workbook.xml.rels" => data.replace(
+                    "</Relationships>",
+                    &format!("<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain\" Target=\"calcChain.xml\"/>{rels}</Relationships>"),
+                ),
+                "[Content_Types].xml" => data.replace(
+                    "</Types>",
+                    &format!("<Override PartName=\"/xl/calcChain.xml\" ContentType=\"{CALC_CHAIN_TYPE}\"/>{types}</Types>"),
+                ),
+                "xl/worksheets/sheet2.xml" => data.replace("<v>1</v>", "<f>1+1</f><v>2</v>"),
+                _ => data,
+            };
+            w.start_file(name, SimpleFileOptions::default()).unwrap();
+            w.write_all(data.as_bytes()).unwrap();
+        }
+        w.start_file("xl/calcChain.xml", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(
+            format!("<calcChain xmlns=\"{MAIN}\"><c r=\"A1\" i=\"2\"/></calcChain>").as_bytes(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn only_a_calculation_chain_laid_out_as_excel_writes_it_is_removed() {
+        let dir = std::env::temp_dir().join(format!("xlkit-edit-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.xlsx").to_string_lossy().into_owned();
+        let dst = dir.join("dst.xlsx").to_string_lossy().into_owned();
+        let p = plan("B", None, &[0, 0, 1], &[1], &[0], &[5.0]);
+        let p = EditPlan { fmts: &[-1], ..p };
+        let has_chain = |path: &str| {
+            ZipArchive::new(File::open(path).unwrap())
+                .unwrap()
+                .by_name("xl/calcChain.xml")
+                .is_ok()
+        };
+        chain_package(&src, "", "");
+        edit(&src, &dst, &p).unwrap();
+        assert!(!has_chain(&dst));
+        assert!(!read(&dst, "xl/_rels/workbook.xml.rels").contains("calcChain"));
+        assert!(!read(&dst, "[Content_Types].xml").contains("calcChain"));
+        // Any other mention of the chain, well-formed or not, keeps it.
+        let odd = [
+            ("<Relationship Id=\"rIdX\" Type=\"urn:x\" Target=\"/xl/./calcChain.xml\"/>", ""),
+            ("<Relationship Type=\"urn:x\" Target=\"calcChain.xml\"/>", ""),
+            ("<Relationship Id=\"rIdX\" Type=\"urn:x\" Target=\"calcChain/../styles.xml\"/>", ""),
+            ("", "<Wrapper><Wrapper></Wrapper><Override PartName=\"/xl/calcChain.xml\" ContentType=\"application/xml\"/></Wrapper>"),
+            ("", "<!-- calcChain -->"),
+        ];
+        for (rels, types) in odd {
+            std::fs::remove_file(&dst).ok();
+            chain_package(&src, rels, types);
+            edit(&src, &dst, &p).unwrap();
+            assert!(has_chain(&dst), "{rels}{types}");
+        }
     }
 
     #[test]

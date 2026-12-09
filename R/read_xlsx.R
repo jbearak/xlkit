@@ -88,7 +88,7 @@ read_xlsx <- function(path, sheet = 1, range = NULL, header = TRUE, names = "uni
 
 # read_xlsx() for one sheet; `context` names the sheet in messages when
 # read_sheets() reads several.
-read_one <- function(path, sheet, range, header, names, types, na, dates, call, context = NULL) {
+read_one <- function(path, sheet, range, header, names, types, na, dates, call, context = NULL, seen = NULL) {
   full <- check_xlsx(path, call)
   header <- check_header(header, call)
   names <- check_names_arg(names, call)
@@ -120,7 +120,7 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
     }
   }
   sheet_name <- resolve_sheet(sheet, info, file, call)
-  g <- read_grid(full, sheet_name, call)
+  g <- read_grid(full, sheet_name, call, seen)
   rect <- resolve_rect(g, r, header, sheet_name, call)
   if (is.null(rect)) return(with_problems(tibble::tibble(), empty_problems()))
 

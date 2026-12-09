@@ -116,17 +116,13 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
         config.check_comments = false;
         config.expand_empty_elements = true;
         let mut buf = Vec::new();
+        let mut claimed = 0;
         loop {
             match xml.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sst" => {
                     // The largest number after any `uniqueCount` key in the
                     // tag, so the check covers whichever one calamine reads.
-                    let count = largest_count(e.as_ref().as_bytes());
-                    if count > most {
-                        return Err(Failure::Corrupt(format!(
-                            "its shared strings claim {count} strings, more than the part can hold"
-                        )));
-                    }
+                    claimed = largest_count(e.as_ref().as_bytes());
                     break;
                 }
                 Ok(Event::Eof) => break,
@@ -134,6 +130,90 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
                 _ => {}
             }
             buf.clear();
+        }
+        drop(xml);
+        // The bound above lets a part of a few kilobytes claim millions of
+        // strings, room for which takes gigabytes. Past a million, the
+        // part must really unzip to five bytes for each.
+        let short = claimed > most
+            || (claimed > 1 << 20 && unzipped_at_least(&mut zip, i, claimed * 5) != Some(true));
+        if short {
+            return Err(Failure::Corrupt(format!(
+                "its shared strings claim {claimed} strings, more than the part can hold"
+            )));
+        }
+    }
+    check_styles(&mut zip)
+}
+
+/// Whether zip entry `i` unzips to at least `n` bytes, reading no more
+/// than that; `None` if it cannot be read that far.
+fn unzipped_at_least<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    i: usize,
+    n: u64,
+) -> Option<bool> {
+    use std::io::Read;
+    let f = zip.by_index(i).ok()?;
+    let got = std::io::copy(&mut f.take(n), &mut std::io::sink()).ok()?;
+    Some(got >= n)
+}
+
+/// The most memory, in bytes, calamine may take for the cell formats of
+/// a styles part.
+const STYLE_BUDGET: u64 = 256 << 20;
+
+/// Refuse a styles part whose cell formats could take calamine more than
+/// `STYLE_BUDGET` bytes. calamine gives each cell format (`xf`) its own
+/// copy of the number format and font it refers to, so a part of a few
+/// megabytes, with one long number format that 100,000 cell formats
+/// share, would take 100 GiB. Rather than follow which format and font
+/// each refers to, each is counted as taking the longest of them (as the
+/// longest `numFmt` and font `name` tags, whatever is in them): Excel
+/// keeps at most 64,000 cell formats, number formats of at most 255
+/// characters and font names of at most 31, so a workbook Excel made
+/// needs a small part of the budget.
+fn check_styles<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<(), Failure> {
+    use quick_xml::events::Event;
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index(i) else { continue };
+        // Any part that could be the styles, whatever its folder.
+        let named = f
+            .name()
+            .is_ok_and(|n| n.to_ascii_lowercase().ends_with("styles.xml"));
+        if !named {
+            continue;
+        }
+        let mut xml = quick_xml::Reader::from_reader(BufReader::new(f));
+        let config = xml.config_mut();
+        config.check_end_names = false;
+        config.trim_text(false);
+        config.check_comments = false;
+        config.expand_empty_elements = true;
+        let (mut xfs, mut longest_code, mut longest_name) = (0u64, 0u64, 0u64);
+        let mut buf = Vec::new();
+        loop {
+            match xml.read_event_into(&mut buf) {
+                // A whole tag is at least as long as any value in it,
+                // however its attributes are written.
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    "numFmt" => longest_code = longest_code.max(e.len() as u64),
+                    "name" => longest_name = longest_name.max(e.len() as u64),
+                    "xf" => xfs += 1,
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break, // calamine says what is wrong
+                _ => {}
+            }
+            buf.clear();
+        }
+        let each = std::mem::size_of::<calamine::Style>() as u64 + 64 + longest_code + longest_name;
+        if xfs.saturating_mul(each) > STYLE_BUDGET {
+            return Err(Failure::Corrupt(format!(
+                "its cell formats would take more than {STYLE_BUDGET} bytes to read"
+            )));
         }
     }
     Ok(())
@@ -326,9 +406,15 @@ pub struct Grid {
     pub text_ids: Vec<i32>,
     /// Merged ranges as 1-based (first row, first column, last row, last column).
     pub merged: Vec<[i32; 4]>,
+    /// How many cells of the grid the file gives, each counted once.
+    pub filled: u64,
 }
 
-pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
+/// `before` is the cells spanned and filled by the sheets read before
+/// this one in the same call (`read_sheets()`), which count against the
+/// same allowance: a workbook of many sheets, each just sparse enough to
+/// pass on its own, would otherwise take time and memory without bound.
+pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
     let mut wb = open(path)?;
     let meta = wb
         .sheets_metadata()
@@ -354,6 +440,7 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
         numbers: Vec::new(),
         texts: Vec::new(),
         text_ids: Vec::new(),
+        filled: 0,
         merged: merged
             .iter()
             .map(|d| {
@@ -447,6 +534,18 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
             distinct(&cells, u64::MAX)
         )));
     }
+    let area = before.0.saturating_add(n);
+    // Counted once each, as they carry over to the next sheet.
+    let filled = distinct(&cells, u64::MAX);
+    // Many sheets may together span more cells than one sheet can, so
+    // only their density counts.
+    if area > 10_000_000 && area > before.1.saturating_add(filled).saturating_mul(16) {
+        return Err(Failure::Corrupt(format!(
+            "its sheets up to \"{sheet}\" span {area} cells, but only {} of them hold anything",
+            before.1.saturating_add(filled)
+        )));
+    }
+    grid.filled = filled;
     let n = n as usize;
     grid.first_row = r0 as i32 + 1;
     grid.first_col = c0 as i32 + 1;
@@ -592,6 +691,64 @@ fn iso_serial(text: &str, is_1904: bool) -> Option<(f64, bool)> {
 #[cfg(test)]
 mod tests {
 
+    /// A zip holding one styles part: number formats, fonts, then 300
+    /// cell formats, each as `xf`.
+    fn styles_zip(
+        numfmts: &str,
+        fonts: &str,
+        xf: &str,
+    ) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("xl/styles.xml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let xfs = xf.repeat(300);
+        let xml = format!(
+            "<styleSheet>{numfmts}<fonts>{fonts}</fonts><cellXfs>{xfs}</cellXfs></styleSheet>"
+        );
+        w.write_all(xml.as_bytes()).unwrap();
+        zip::ZipArchive::new(w.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn styles_are_budgeted_for_the_longest_format_and_font() {
+        let long = " ".repeat(1 << 20);
+        let numfmts =
+            format!("<numFmts><numFmt numFmtId=\"164\" formatCode=\"0{long}\"/></numFmts>");
+        let font = format!("<font><name val=\"{long}\"/></font>");
+        let refused =
+            |z: &mut zip::ZipArchive<_>| matches!(check_styles(z), Err(Failure::Corrupt(_)));
+        // 300 copies of a mebibyte, whichever format or font each names.
+        assert!(refused(&mut styles_zip(
+            &numfmts,
+            "",
+            "<xf numFmtId=\"164\"/>"
+        )));
+        assert!(refused(&mut styles_zip(
+            &numfmts,
+            "",
+            "<xf x:numFmtId=\"0\" numFmtId=\"164\"/>"
+        )));
+        assert!(refused(&mut styles_zip(
+            "",
+            &format!("<x>{font}</x>"),
+            "<xf fontId=\"0\"/>"
+        )));
+        // An attribute written so that a scan of attributes would miss it.
+        let hidden =
+            format!("<numFmts><numFmt numFmtId=\"164\" formatCode\u{c}=\"0{long}\"/></numFmts>");
+        assert!(refused(&mut styles_zip(
+            &hidden,
+            "",
+            "<xf numFmtId=\"164\"/>"
+        )));
+        assert!(!refused(&mut styles_zip(
+            "<numFmts><numFmt numFmtId=\"164\" formatCode=\"0.0\"/></numFmts>",
+            "<font><name val=\"Calibri\"/></font>",
+            "<xf numFmtId=\"164\" fontId=\"0\"/>"
+        )));
+    }
+
     #[test]
     fn largest_count_covers_every_unique_count_key() {
         assert_eq!(largest_count(b"sst count=\"9\""), 0);
@@ -634,7 +791,7 @@ mod tests {
 
     #[test]
     fn reads_cells_with_excel_coordinates() {
-        let grid = read_sheet(&fixture("edge.xlsx"), "Ranges").unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Ranges", (0, 0)).unwrap();
         // Data in B3:D8 and a stray value in F10.
         assert_eq!(
             (grid.first_row, grid.first_col, grid.nrow, grid.ncol),
@@ -649,11 +806,11 @@ mod tests {
     #[test]
     fn chart_sheets_and_missing_sheets_fail() {
         assert!(matches!(
-            read_sheet(&fixture("edge.xlsx"), "Plot"),
+            read_sheet(&fixture("edge.xlsx"), "Plot", (0, 0)),
             Err(Failure::NotWorksheet(_))
         ));
         assert!(matches!(
-            read_sheet(&fixture("edge.xlsx"), "Nope"),
+            read_sheet(&fixture("edge.xlsx"), "Nope", (0, 0)),
             Err(Failure::NoSheet(_))
         ));
         let info = info(&fixture("edge.xlsx")).unwrap();
@@ -663,7 +820,7 @@ mod tests {
 
     #[test]
     fn errors_and_formats() {
-        let grid = read_sheet(&fixture("edge.xlsx"), "Errors").unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Errors", (0, 0)).unwrap();
         let texts: Vec<&str> = grid.text_ids[1..8]
             .iter()
             .map(|&i| grid.texts[i as usize].as_str())
@@ -674,7 +831,7 @@ mod tests {
         );
         assert!(grid.kinds[1..8].iter().all(|&k| k == ERROR));
 
-        let grid = read_sheet(&fixture("edge.xlsx"), "Formats").unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Formats", (0, 0)).unwrap();
         // Row 2 holds the values; columns in the order the fixture writes them.
         let kind = |col: usize| grid.kinds[col * 2 + 1];
         assert_eq!(kind(0), NumberKind::Number as u8); // 0.0%
