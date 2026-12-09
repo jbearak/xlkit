@@ -184,6 +184,9 @@ pub struct Edited {
 struct Package {
     zip: ZipArchive<BufReader<File>>,
     names: Vec<String>,
+    // The names in lower case: Excel, and calamine, find a part whatever
+    // the case of its name.
+    lower: HashSet<String>,
 }
 
 impl Package {
@@ -200,12 +203,15 @@ impl Package {
                     .and_then(|r| r.ok())
                     .map(|s| s.into_owned())
             })
-            .collect();
-        Ok(Package { zip, names })
+            .collect::<Vec<String>>();
+        let lower = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        Ok(Package { zip, names, lower })
     }
 
+    /// Whether the package has a part of this name, in any case, so a new
+    /// part never differs from an old one only in case.
     fn has(&self, name: &str) -> bool {
-        self.names.iter().any(|n| n == name)
+        self.lower.contains(&name.to_ascii_lowercase())
     }
 
     fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, Failure> {
@@ -636,35 +642,101 @@ struct Table {
     new_names: Option<Vec<String>>,
 }
 
-fn read_tables(pkg: &mut Package, sheet_part: &str) -> Result<Vec<Table>, Failure> {
+/// The Excel tables on the sheet `sheet_part`, whose XML is `sheet_xml`.
+/// Only a table the sheet lists in its `tableParts` is the sheet's: a
+/// relationship to a table it does not list is left alone, and a table
+/// another sheet's relationships also name is refused, as an edit here
+/// would clear cells for, and resize, a table that is shown elsewhere.
+/// A table named twice is read once, as the reader reads it
+/// (`package::table_defs()`): a file can name one large part many
+/// thousands of times. A table whose `ref` cannot be read is refused,
+/// not passed over, so its header is never written over unawares.
+fn read_tables(
+    pkg: &mut Package,
+    sheet_part: &str,
+    sheet_xml: &[u8],
+    rel_list: &[Rel],
+) -> Result<Vec<Table>, Failure> {
     let mut out = Vec::new();
+    // The tags whose namespace declarations a tablePart inherits.
+    let outer: Vec<String> = [&b"tableParts"[..], b"worksheet"]
+        .iter()
+        .filter_map(|local| live_elements(sheet_xml, local).into_iter().next())
+        .map(|(_, s)| tag_text(sheet_xml, &s))
+        .collect();
+    let listed: HashSet<String> = live_elements(sheet_xml, b"tablePart")
+        .into_iter()
+        .filter_map(|(_, s)| rel_id(&tag_text(sheet_xml, &s), &outer))
+        .collect();
+    if listed.is_empty() {
+        return Ok(out);
+    }
     let Some(r) = pkg.read(&rels_name(sheet_part))? else {
         return Ok(out);
     };
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for rel in rels(&r, dir_of(sheet_part)) {
-        if rel.external || !rel.typ.ends_with("/table") {
+        if rel.external || !rel.typ.ends_with("/table") || !listed.contains(&rel.id) {
             continue;
         }
-        let Some(xml) = pkg.read(&rel.target)? else {
+        if seen.insert(rel.target.clone()) {
+            targets.push(rel.target);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(out);
+    }
+    // The tables other sheets' relationships name, each sheet's read once.
+    let mut others: HashSet<String> = HashSet::new();
+    let mut seen_parts: HashSet<&str> = HashSet::new();
+    for rel in rel_list {
+        if rel.external
+            || !rel.typ.ends_with("/worksheet")
+            || rel.target == sheet_part
+            || !seen_parts.insert(&rel.target)
+        {
+            continue;
+        }
+        let Some(r) = pkg.read(&rels_name(&rel.target))? else {
+            continue;
+        };
+        others.extend(
+            rels(&r, dir_of(&rel.target))
+                .into_iter()
+                .filter(|t| !t.external && t.typ.ends_with("/table"))
+                .map(|t| t.target),
+        );
+    }
+    for target in targets {
+        if others.contains(&target) {
+            return Err(Failure::Corrupt(format!(
+                "its table part {target} belongs to more than one sheet"
+            )));
+        }
+        let Some(xml) = pkg.read(&target)? else {
             continue;
         };
         let Some((_, root)) = live_elements(&xml, b"table").into_iter().next() else {
             continue;
         };
         let tag = tag_text(&xml, &root);
-        let Some(rect) = attr(&tag, "ref").and_then(|r| parse_range(&r)) else {
-            continue;
-        };
-        if rect[0] > rect[2] || rect[1] > rect[3] {
-            continue;
-        }
+        // Read as the reader reads it (package.rs's cells()).
+        let rect = attr(&tag, "ref")
+            .and_then(|r| parse_range(&r.to_ascii_uppercase()))
+            .filter(|r| r[0] <= r[2] && r[1] <= r[3])
+            .ok_or_else(|| {
+                Failure::Corrupt(format!(
+                    "its table part {target} does not say which cells it covers"
+                ))
+            })?;
         let count = |k: &str, d: u32| {
             attr(&tag, k)
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(d)
         };
         out.push(Table {
-            part: rel.target,
+            part: target,
             name: attr(&tag, "displayName")
                 .or_else(|| attr(&tag, "name"))
                 .unwrap_or_default(),
@@ -1020,7 +1092,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     let mut tables = if is_new {
         Vec::new()
     } else {
-        read_tables(&mut pkg, &sheet_part)?
+        read_tables(&mut pkg, &sheet_part, &sheet_xml, &rel_list)?
     };
     let mut resized: Vec<usize> = Vec::new();
     let mut piece_is_table = vec![false; pieces.len()];

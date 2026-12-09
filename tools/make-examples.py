@@ -976,6 +976,98 @@ def scoped_names():
     save(wb, os.path.join(FIXTURES, "scoped-names.xlsx"))
 
 
+def edit_tables():
+    """Workbooks whose tables an edit must find as the reader does, and
+    a workbook whose sheet part an added sheet must not repeat in another
+    case."""
+    rel_table = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table"
+
+    def births_book():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        ws.add_table(Table(displayName="BirthsTable", ref="A1:B3"))
+        deaths = wb.create_sheet("Deaths")
+        for row in [["year", "deaths"], [2021, 40], [2022, 41]]:
+            deaths.append(row)
+        return wb
+
+    # Deaths' relationships name the Births table, which Deaths does not
+    # list in its tableParts.
+    stale_rels = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                  b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                  b'<Relationship Id="rId1" Type="' + rel_table + b'" Target="/xl/tables/table1.xml"/>'
+                  b"</Relationships>")
+    save(births_book(), os.path.join(FIXTURES, "stale-table.xlsx"),
+         add=[("xl/worksheets/_rels/sheet2.xml.rels", stale_rels)])
+
+    # Deaths lists the Births table in its tableParts too.
+    def listed(name, data):
+        if name == "xl/worksheets/sheet2.xml":
+            data = data.replace(b"</worksheet>", b'<tableParts count="1"><tablePart '
+                                b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                                b'r:id="rId1"/></tableParts></worksheet>')
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "two-sheet-table.xlsx"), listed,
+         add=[("xl/worksheets/_rels/sheet2.xml.rels", stale_rels)])
+
+    # A table whose ref is in lower case, as the reader reads it.
+    def lower(name, data):
+        if name == "xl/tables/table1.xml":
+            assert data.count(b'ref="A1:B3"') == 2
+            data = data.replace(b'ref="A1:B3"', b'ref="a1:b3"')
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "lower-table.xlsx"), lower)
+
+    # The Births table named by 20,000 relationships, each listed in
+    # tableParts, its part padded to a megabyte: 20 GB if each were read.
+    n = 20000
+
+    def repeated(name, data):
+        if name == "xl/worksheets/_rels/sheet1.xml.rels":
+            assert b'Id="rId1"' in data
+            more = b"".join(b'<Relationship Id="rT%d" Type="%s" Target="/xl/tables/table1.xml"/>' % (i, rel_table)
+                            for i in range(n))
+            data = data.replace(b"</Relationships>", more + b"</Relationships>")
+        elif name == "xl/worksheets/sheet1.xml":
+            more = b"".join(b'<tablePart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/'
+                            b'relationships" r:id="rT%d"/>' % i for i in range(n))
+            assert b"</tableParts>" in data
+            data = data.replace(b"</tableParts>", more + b"</tableParts>")
+        elif name == "xl/tables/table1.xml":
+            data = data.replace(b"</table>", b"<!--" + b" " * (1 << 20) + b"--></table>")
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "repeated-table.xlsx"), repeated)
+
+    # The one sheet's part is named Sheet1.xml, capitalized.
+    wb = openpyxl.Workbook()
+    wb.active.title = "Births"
+    wb.active["A1"] = 120
+    save_to = os.path.join(FIXTURES, "capital-part.xlsx")
+
+    def capital(name, data):
+        return data.replace(b"worksheets/sheet1.xml", b"worksheets/Sheet1.xml")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    src = zipfile.ZipFile(io.BytesIO(buf.getvalue()))
+    with zipfile.ZipFile(save_to, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in src.infolist():
+            data = src.read(info.filename)
+            if info.filename == "docProps/core.xml":
+                data = re.sub(rb"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)",
+                              rb"\g<1>2024-01-01T00:00:00Z\g<2>", data)
+            fixed = zipfile.ZipInfo(capital(None, info.filename.encode()).decode(), date_time=(2024, 1, 1, 0, 0, 0))
+            fixed.compress_type = zipfile.ZIP_DEFLATED
+            out.writestr(fixed, capital(info.filename, data))
+    print("wrote", os.path.relpath(save_to, ROOT))
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -993,6 +1085,7 @@ def main():
     inherited()
     hostile()
     scoped_names()
+    edit_tables()
 
 
 if __name__ == "__main__":

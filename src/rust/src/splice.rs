@@ -19,7 +19,7 @@
 //! `fullCalcOnLoad` instead); and the `<dimension>` is widened here.
 
 use memchr::memmem;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 const MAX_ROWS: u64 = 1_048_576;
@@ -1189,7 +1189,9 @@ pub fn scan_rows(
         if let Some(r) = index {
             out.rows.entry(r).or_default().push(span);
         }
-        let mut other_rows: Vec<u32> = Vec::new();
+        // The other rows this row's cells name, each once. A set: a row
+        // can hold a million cells, each naming another row.
+        let mut other_rows: HashSet<u32> = HashSet::new();
         // The cells of this row.
         let mut cpos = tag_end + 1;
         while cpos < close {
@@ -1235,8 +1237,8 @@ pub fn scan_rows(
                     )
                 }
                 Reference::Valid(r, c) => {
-                    if Some(r) != index && !other_rows.contains(&r) {
-                        other_rows.push(r);
+                    if Some(r) != index {
+                        other_rows.insert(r);
                     }
                     if capture(r) {
                         out.cells.insert(
