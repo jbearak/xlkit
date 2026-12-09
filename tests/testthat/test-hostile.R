@@ -188,6 +188,8 @@ test_that("sheets that are one part, or have one name, are refused", {
 })
 
 test_that("a workbook held open is read anew once it changes", {
+  # Windows does not let a file that is open be replaced.
+  skip_on_os("windows")
   path <- temp_xlsx()
   write_xlsx(data.frame(births = 105L), path)
   xlkit:::hold_workbook(path, NULL)
