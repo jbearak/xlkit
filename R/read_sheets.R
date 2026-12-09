@@ -32,13 +32,20 @@ read_sheets <- function(path, sheets = NULL, ...) {
   }
   args <- utils_modify(list(range = NULL, header = TRUE, names = "unique", types = NULL, na = "", dates = TRUE), args)
   full <- check_xlsx(path, call)
+  # Open and check the workbook once for every sheet, not once per sheet:
+  # with thousands of sheets, opening it again for each would take time
+  # that grows with the square of their number.
+  hold_workbook(full, call)
+  on.exit(release_workbook(), add = TRUE)
   info <- workbook_info(full, call)
   chosen <- choose_sheets(sheets, info, basename(path), call)
   # The sheets share one allowance for cells that hold nothing (see
-  # read_grid()).
+  # read_grid()), and the workbook's sheets and names, read once.
   seen <- new.env(parent = emptyenv())
   seen$area <- 0
   seen$filled <- 0
+  seen$info <- info
+  seen$full <- full
   out <- lapply(chosen, function(s) {
     read_one(path, s, args$range, args$header, args$names, args$types, args$na, args$dates,
              call = call, context = if (length(chosen) > 1) s else NULL, seen = seen)

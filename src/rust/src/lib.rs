@@ -199,6 +199,21 @@ pub extern "C" fn xl_info(path: *const c_char) -> XlResult {
     })
 }
 
+/// Open and check the workbook at `path` once, for the reads that follow
+/// to share until it is released (see `read::hold`); an empty `path`
+/// releases it. Nothing comes back but a failure.
+#[no_mangle]
+pub extern "C" fn xl_hold(path: *const c_char) -> XlResult {
+    run::<read::Failure, _>(&[path], |a| {
+        if a[0].is_empty() {
+            read::release();
+        } else {
+            read::hold(a[0])?;
+        }
+        Ok(Out::default())
+    })
+}
+
 /// Defined names and Excel tables: strings are `name, sheet, formula`
 /// for each; ints are six per name (see `read::Named`).
 #[no_mangle]

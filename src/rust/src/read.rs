@@ -84,6 +84,78 @@ pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
     Xlsx::new(reader).map_err(failure)
 }
 
+/// A file's size and time of last change, to tell whether the file
+/// held open is still the one at its path.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &str) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+struct Held {
+    path: String,
+    stamp: Stamp,
+    wb: Xlsx<BufReader<File>>,
+}
+
+thread_local! {
+    /// The workbook `read_sheets()` reads from, opened and checked once
+    /// for the whole call (`hold()`). Opening checks every part and
+    /// reads the shared strings and styles, so opening it again for
+    /// each of thousands of sheets would take time that grows with the
+    /// square of their number. R calls in from one thread only.
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Open and check the workbook at `path` once and keep it until
+/// `release()`, for the calls in between to share.
+pub fn hold(path: &str) -> Result<(), Failure> {
+    release();
+    let stamp = stamp(path).ok_or_else(|| Failure::Io(format!("{path} cannot be read")))?;
+    let wb = open(path)?;
+    HELD.with(|h| {
+        *h.borrow_mut() = Some(Held {
+            path: path.to_string(),
+            stamp,
+            wb,
+        })
+    });
+    Ok(())
+}
+
+pub fn release() {
+    HELD.with(|h| h.borrow_mut().take());
+}
+
+/// Run `f` on the workbook at `path`: the one held open, if it is that
+/// file unchanged, or else one opened (and checked) for this call.
+fn with_workbook<T>(
+    path: &str,
+    f: impl FnOnce(&mut Xlsx<BufReader<File>>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let now = stamp(path);
+    let held = HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.take() {
+            Some(held) if held.path == path && Some(held.stamp) == now => Some(held),
+            other => {
+                *h = other;
+                None
+            }
+        }
+    });
+    match held {
+        Some(mut held) => {
+            // Taken out while `f` runs, so a panic in `f` drops it.
+            let out = f(&mut held.wb);
+            HELD.with(|h| *h.borrow_mut() = Some(held));
+            out
+        }
+        None => f(&mut open(path)?),
+    }
+}
+
 /// Refuse a shared-strings part that claims more strings than it could
 /// hold. calamine sets aside room for the count the part declares before
 /// reading a string, so a small file declaring trillions would end the R
@@ -143,7 +215,8 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
             )));
         }
     }
-    check_styles(&mut zip)
+    check_styles(&mut zip)?;
+    crate::package::check_sheets(&mut zip)
 }
 
 /// Whether zip entry `i` unzips to at least `n` bytes, reading no more
@@ -311,9 +384,12 @@ pub struct Info {
 }
 
 pub fn info(path: &str) -> Result<Info, Failure> {
-    let wb = open(path)?;
+    with_workbook(path, |wb| Ok(info_of(wb)))
+}
+
+fn info_of(wb: &Xlsx<BufReader<File>>) -> Info {
     let meta = wb.sheets_metadata();
-    Ok(Info {
+    Info {
         names: meta.iter().map(|s| s.name.clone()).collect(),
         types: meta
             .iter()
@@ -324,7 +400,7 @@ pub fn info(path: &str) -> Result<Info, Failure> {
             })
             .collect(),
         is_1904: wb.has_1904_epoch(),
-    })
+    }
 }
 
 /// A named range: a defined name or an Excel table, with its sheet and
@@ -343,13 +419,12 @@ pub struct Named {
 }
 
 pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
-    let wb = open(path)?;
-    let defined = wb.defined_names();
+    let defined = with_workbook(path, |wb| Ok(wb.defined_names().to_vec()))?;
     // Each name's sheet, when the workbook's own list lines up with
     // calamine's; otherwise every name counts as the workbook's.
     let scopes = crate::package::defined_name_scopes(path)?;
     let aligned =
-        scopes.len() == defined.len() && scopes.iter().zip(defined).all(|((a, _), (b, _))| a == b);
+        scopes.len() == defined.len() && scopes.iter().zip(&defined).all(|((a, _), (b, _))| a == b);
     let mut out: Vec<Named> = defined
         .iter()
         .enumerate()
@@ -415,7 +490,14 @@ pub struct Grid {
 /// same allowance: a workbook of many sheets, each just sparse enough to
 /// pass on its own, would otherwise take time and memory without bound.
 pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
-    let mut wb = open(path)?;
+    with_workbook(path, |wb| read_sheet_of(wb, sheet, before))
+}
+
+fn read_sheet_of(
+    wb: &mut Xlsx<BufReader<File>>,
+    sheet: &str,
+    before: (u64, u64),
+) -> Result<Grid, Failure> {
     let meta = wb
         .sheets_metadata()
         .iter()

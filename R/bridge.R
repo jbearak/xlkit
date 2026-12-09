@@ -72,6 +72,20 @@ workbook_info <- function(path, call) {
   list(names = res$strings, types = types, is_1904 = res$ints[[1]] == 1L)
 }
 
+# Keep the workbook at `path` open, checked once, for the calls that
+# follow until release_workbook(). A call for another file, or for this
+# one after it changed, opens that file as usual.
+hold_workbook <- function(path, call) {
+  res <- .Call(C_xl_hold, enc2utf8(path))
+  if (!is.null(res$status)) rust_failed(res, path, call)
+  invisible()
+}
+
+release_workbook <- function() {
+  .Call(C_xl_hold, "")
+  invisible()
+}
+
 # Defined names and Excel tables: a data frame of name, sheet, formula,
 # and for tables the rows and columns they cover.
 workbook_names <- function(path, call) {

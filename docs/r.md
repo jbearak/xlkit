@@ -948,6 +948,7 @@ df$sex <- haven::labelled(match(df$sex, c("Male", "Female")), c(Male = 1, Female
 | `N cells in col could not be read as ...` (warning) | `types` asked for a type some cells do not fit | `xlsx_problems(df)`; choose `"text"` and convert yourself |
 | `N cells hold Excel errors` (warning) | formulas in the workbook gave errors | `xlsx_problems(df)`; `"text"` keeps the error text |
 | `N cells hold NaN or Inf` (warning) | `write_xlsx()` wrote numbers Excel cannot store as blank cells | replace them with numbers or `NA` first |
+| `The defined name "X" belongs to sheets ...` | several sheets each have their own name `X`, and the sheet read has none | give `sheet =` one of the sheets listed |
 | `No sheet of ... is named "X" or matches it as a regular expression` | `read_sheets()`'s `sheets` names no sheet and matches none | use a name from `xlsx_sheets()`, or fix the expression |
 | `` `path` must end in .xlsx, and ... does not `` | `write_xlsx()` was given a path with another extension (`write_sheet()` and `write_cells()` say `.xlsx or .xlsm`, which they also edit) | end the path in `.xlsx` |
 | `... cannot be written: its folder, ..., does not exist` | the folder in `path` is missing | make it with `dir.create()`, or fix the path |

@@ -152,3 +152,55 @@ test_that("a calculation chain relationship that points at a sheet does not remo
   write_cells(path, "Total", A1 = 1)
   expect_identical(read_xlsx(path, sheet = "Births")$births, c(98L, 105L))
 })
+
+test_that("an edit finds a sheet whose relationship id has another prefix and spaces", {
+  path <- temp_copy(fixture("spaced-id.xlsx"))
+  write_cells(path, "Births", C1 = "deaths", C2 = 40L)
+  expect_identical(xlsx_sheets(path), "Births")
+  expect_identical(bare(read_xlsx(path)), tibble::tibble(year = 2023L, births = 105L, deaths = 40L))
+})
+
+test_that("an edit refuses a workbook with a sheet whose part it cannot find", {
+  path <- temp_copy(fixture("no-id.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", C1 = 1), "no-id.xlsx could not be read")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("names that are each just sparse enough are refused together", {
+  path <- fixture("sparse-names.xlsx")
+  expect_identical(dim(read_xlsx(path, sheet = "Births 2024", range = "Block", header = FALSE)), c(51000L, 100L))
+  expect_error(
+    read_sheets(path, range = "Block", header = FALSE),
+    "\"Block\" on the sheets up to this one covers 10,200,000 cells, but only 4 cells of those sheets hold anything"
+  )
+})
+
+test_that("a merged range listed many times, or overlapping another, names its columns once", {
+  df <- quietly(read_xlsx(fixture("repeated-merges.xlsx")))
+  expect_identical(names(df), c("Births", "Births_B", "C", "year"))
+})
+
+test_that("sheets that are one part, or have one name, are refused", {
+  expect_error(read_sheets(fixture("shared-part.xlsx")), "its sheets \"S1\" and \"S2\" are both the part xl/worksheets/sheet1.xml")
+  expect_error(xlsx_sheets(fixture("shared-part.xlsx")), "are both the part")
+  expect_error(read_xlsx(fixture("same-name.xlsx")), "it has two sheets named \"BIRTHS\"")
+})
+
+test_that("a workbook held open is read anew once it changes", {
+  path <- temp_xlsx()
+  write_xlsx(data.frame(births = 105L), path)
+  xlkit:::hold_workbook(path, NULL)
+  on.exit(xlkit:::release_workbook(), add = TRUE)
+  expect_identical(read_xlsx(path)$births, 105L)
+  write_xlsx(data.frame(births = c(98L, 101L), deaths = 40L), path, replace = TRUE)
+  expect_identical(bare(read_xlsx(path)), tibble::tibble(births = c(98L, 101L), deaths = 40L))
+  expect_identical(read_xlsx(fixture("spaced-id.xlsx"))$births, 105L)
+})
+
+test_that("a name that belongs only to other sheets is refused, not read from the first", {
+  expect_error(
+    read_xlsx(fixture("scoped-names.xlsx"), sheet = "C", range = "LocalBlock"),
+    "The defined name \"LocalBlock\" belongs to sheets \"A\" and \"B\", not to sheet \"C\"."
+  )
+})

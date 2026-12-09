@@ -77,14 +77,17 @@ uniquify <- function(text, letters) {
   out[blank] <- letters[blank]
   why <- ifelse(blank, "blank", NA_character_)
   of <- rep(NA_integer_, length(text))
+  seen <- name_map()
   for (i in seq_along(out)) {
-    if (blank[i] || i == 1) next
-    earlier <- match(out[i], out[seq_len(i - 1)])
-    if (!is.na(earlier)) {
-      out[i] <- paste0(text[i], "_", letters[i])
-      why[i] <- "repeat"
-      of[i] <- earlier
+    if (!blank[i] && i > 1) {
+      earlier <- seen$find(out[i], out)
+      if (!is.na(earlier)) {
+        out[i] <- paste0(text[i], "_", letters[i])
+        why[i] <- "repeat"
+        of[i] <- earlier
+      }
     }
+    if (is.na(seen$find(out[i], out))) seen$add(out[i], i)
   }
   repaired <- which(!is.na(why))
   list(names = out, repairs = data.frame(index = repaired, why = why[repaired], of = of[repaired]))
@@ -100,16 +103,17 @@ finish_unique <- function(out, letters, convert, base = out, limit = Inf, uncut 
   index <- integer()
   why <- character()
   of <- integer()
+  seen <- name_map()
   for (i in seq_along(out)) {
     k <- 1
-    earlier <- match(out[i], out[seq_len(i - 1)])
+    earlier <- seen$find(out[i], out)
     if (!is.na(earlier)) {
       index <- c(index, i)
       cut <- given[i] == given[earlier] && uncut[i] != uncut[earlier]
       why <- c(why, if (cut) "cut" else "rule")
       of <- c(of, earlier)
     }
-    while (out[i] %in% out[seq_len(i - 1)]) {
+    while (!is.na(seen$find(out[i], out))) {
       suffix <- convert(paste0("x_", letters[i], if (k > 1) paste0("_", k)))
       suffix <- substr(suffix, 2, nchar(suffix))
       stem <- convert(base[i])
@@ -117,8 +121,32 @@ finish_unique <- function(out, letters, convert, base = out, limit = Inf, uncut 
       out[i] <- paste0(stem, suffix)
       k <- k + 1
     }
+    seen$add(out[i], i)
   }
   list(names = out, repairs = data.frame(index = index, why = why, of = of))
+}
+
+# The first position of each name added, for the loops above, which ask
+# for each column whether an earlier one has its name: match() against
+# all the names before it would take time that grows with the square of
+# the number of columns, up to Excel's 16,384. An environment's names are
+# at most 10,000 bytes, so a longer name is kept under its start and
+# compared in full.
+name_map <- function() {
+  e <- new.env(hash = TRUE, parent = emptyenv())
+  key <- function(x) {
+    if (nchar(x, "bytes") <= 9000) paste0("=", x) else paste0("~", substr(x, 1, 2000))
+  }
+  list(
+    find = function(x, names) {
+      for (j in e[[key(x)]]) if (isTRUE(names[[j]] == x)) return(j)
+      NA_integer_
+    },
+    add = function(x, i) {
+      k <- key(x)
+      e[[k]] <- c(e[[k]], i)
+    }
+  )
 }
 
 snake_name <- function(x) {
