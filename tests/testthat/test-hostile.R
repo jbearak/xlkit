@@ -104,6 +104,11 @@ test_that("writing through a symbolic link changes the file it points to", {
   write_xlsx(data.frame(births = 120L), file.path(dir, "ahead.xlsx"))
   expect_identical(Sys.readlink(file.path(dir, "ahead.xlsx")), "later.xlsx")
   expect_identical(read_xlsx(file.path(dir, "later.xlsx"))$births, 120L)
+  # A loop of links is refused, and left as it was.
+  file.symlink("loop2.xlsx", file.path(dir, "loop1.xlsx"))
+  file.symlink("loop1.xlsx", file.path(dir, "loop2.xlsx"))
+  expect_error(write_xlsx(data.frame(births = 1L), file.path(dir, "loop1.xlsx"), replace = TRUE), "in a loop")
+  expect_identical(Sys.readlink(file.path(dir, "loop1.xlsx")), "loop2.xlsx")
 })
 
 test_that("a guess at a misspelled name skips names of very different length", {
@@ -111,4 +116,6 @@ test_that("a guess at a misspelled name skips names of very different length", {
   expect_null(xlkit:::closest(long, paste0(long, "x")))
   expect_null(xlkit:::closest("birth", strrep("b", 30000)))
   expect_identical(xlkit:::closest("brths", c("births", strrep("b", 30000))), "births")
+  # Nor among so many names that comparing them all would take long.
+  expect_null(xlkit:::closest("brths", c(rep("deaths", 200000), "births")))
 })

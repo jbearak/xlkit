@@ -24,7 +24,7 @@ check_edit_path <- function(path, call) {
       i = "xlkit edits .xlsx and .xlsm workbooks."
     ), call = call)
   }
-  full <- follow_link(path.expand(path))
+  full <- follow_link(path.expand(path), path, call)
   if (dir.exists(full)) rlang::abort(paste0(path, " is a folder, not an .xlsx file."), call = call)
   if (!dir.exists(dirname(full))) {
     rlang::abort(c(

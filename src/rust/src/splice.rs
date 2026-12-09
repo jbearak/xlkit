@@ -563,31 +563,22 @@ pub(crate) fn encode_text(s: &str) -> String {
 /// `_x005F_`, and a control character takes that form instead of being
 /// dropped.
 pub(crate) fn encode_cell_text(s: &str) -> String {
+    let unsafe_char = |c: char| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFE}' || c == '\u{FFFF}'
+    };
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     for (i, c) in s.char_indices() {
+        // A literal `_xHHHH` followed by `_`, or by a character written as
+        // an escape (whose own `_` would end the run), reads as an escape.
         let escape_run = c == '_'
             && b.len() >= i + 7
             && b[i + 1] == b'x'
             && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
-            && b[i + 6] == b'_';
+            && (b[i + 6] == b'_' || s[i + 6..].chars().next().is_some_and(unsafe_char));
         if escape_run {
             out.push_str("_x005F_");
-        } else if (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
-            || c == '\u{FFFE}'
-            || c == '\u{FFFF}'
-        {
-            // `_xHHHH` just before would read as an escape ending in this
-            // one's `_`, so its underscore is escaped as a literal run's is.
-            let o = out.as_bytes();
-            let n = o.len();
-            if n >= 6
-                && o[n - 6] == b'_'
-                && o[n - 5] == b'x'
-                && o[n - 4..].iter().all(u8::is_ascii_hexdigit)
-            {
-                out.insert_str(n - 6, "_x005F");
-            }
+        } else if unsafe_char(c) {
             out.push_str(&format!("_x{:04X}_", c as u32));
         } else {
             out.push(c);
@@ -2107,6 +2098,7 @@ mod tests {
         assert_eq!(encode_cell_text("pre_x0041_post"), "pre_x005F_x0041_post");
         assert_eq!(encode_cell_text("a\u{1}b"), "a_x0001_b");
         assert_eq!(encode_cell_text("_x0041\u{1}"), "_x005F_x0041_x0001_");
+        assert_eq!(encode_cell_text("\u{1}x0041\u{1}"), "_x0001_x0041_x0001_");
         assert_eq!(encode_cell_text("_x00_ & _xZZZZ_"), "_x00_ &amp; _xZZZZ_");
         assert_eq!(encode_cell_text("tab\there"), "tab\there");
     }

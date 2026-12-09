@@ -152,16 +152,27 @@ pub(crate) fn inflation_limit(compressed: u64) -> u64 {
 /// single part (styles, the workbook, a sheet) that xlkit or calamine
 /// reads whole. A part is unzipped here, and only as far as the limit,
 /// only when its zip entry says it is that large; the zip reader never
-/// gives more than an entry says. A compressed size is taken as no more
-/// than the file's, `file_len`: the zip reader does not check it.
+/// gives more than an entry says. The zip reader does not check a
+/// compressed size, so it is taken as no more than the bytes from the
+/// entry's header to the next entry's, or to the end of the file
+/// (`file_len`).
 pub(crate) fn check_inflation<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     file_len: u64,
 ) -> Result<(), Failure> {
     use std::io::Read;
+    let mut starts: Vec<u64> = (0..zip.len())
+        .filter_map(|i| zip.by_index_raw(i).ok().map(|f| f.header_start()))
+        .collect();
+    starts.sort_unstable();
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
-        let limit = inflation_limit(f.compressed_size().min(file_len));
+        let at = f.header_start();
+        let end = starts
+            .get(starts.partition_point(|&s| s <= at))
+            .copied()
+            .unwrap_or(file_len);
+        let limit = inflation_limit(f.compressed_size().min(end.saturating_sub(at)));
         if f.size() <= limit {
             continue;
         }

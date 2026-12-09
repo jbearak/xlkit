@@ -104,10 +104,15 @@ resolve_name <- function(name, path, call, want = NULL) {
   names <- workbook_names(path, call)
   hit <- which(tolower(names$name) == tolower(name))
   if (length(hit) > 1 && !is.null(want)) {
+    # Excel compares sheet names without regard to case.
     on <- vapply(hit, function(k) {
-      if (!nzchar(names$formula[[k]])) return(identical(names$sheet[[k]], want))
-      r <- tryCatch(parse_range(sub("^=", "", names$formula[[k]]), call = NULL), error = function(e) NULL)
-      identical(r$sheet, want)
+      on_sheet <- if (nzchar(names$formula[[k]])) {
+        r <- tryCatch(parse_range(sub("^=", "", names$formula[[k]]), call = NULL), error = function(e) NULL)
+        r$sheet
+      } else {
+        names$sheet[[k]]
+      }
+      !is.null(on_sheet) && identical(tolower(on_sheet), tolower(want))
     }, logical(1))
     if (any(on)) hit <- hit[on]
   }

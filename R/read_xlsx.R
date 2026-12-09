@@ -103,8 +103,8 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
   if (!is.null(range)) {
     r <- parse_range(range, call)
     if (!is.null(r$name)) {
-      want <- if (is.character(sheet)) {
-        sheet
+      want <- if (is.character(sheet) && length(sheet) == 1 && !is.na(sheet)) {
+        unname(sheet)
       } else if (is.numeric(sheet) && length(sheet) == 1 && !is.na(sheet) && sheet %in% seq_along(info$names)) {
         info$names[[sheet]]
       }

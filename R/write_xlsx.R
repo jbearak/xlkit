@@ -144,14 +144,15 @@ write_xlsx <- function(x, path, sheet = "Sheet1", header = "names", values = "la
 # it, which would replace the link with a file of its own and leave the
 # file it points to as it was. A relative target is relative to the
 # link's folder. A chain of links is followed up to 40 links deep, as
-# the operating system does.
-follow_link <- function(full) {
-  for (i in seq_len(40)) {
+# the operating system does; a longer chain or a loop is an error.
+follow_link <- function(full, path, call) {
+  for (i in seq_len(41)) {
     link <- Sys.readlink(full)
     if (is.na(link) || !nzchar(link)) return(full)
     full <- if (grepl("^(/|[A-Za-z]:[/\\\\])", link)) link else file.path(dirname(full), link)
   }
-  full
+  rlang::abort(paste0(path, " is a symbolic link that leads through more than 40 links, or in a loop."),
+               call = call)
 }
 
 check_write_path <- function(path, call) {
@@ -164,7 +165,7 @@ check_write_path <- function(path, call) {
       i = "xlkit writes .xlsx workbooks; Excel will not open one with another extension."
     ), call = call)
   }
-  full <- follow_link(path.expand(path))
+  full <- follow_link(path.expand(path), path, call)
   if (dir.exists(full)) rlang::abort(paste0(path, " is a folder, not an .xlsx file."), call = call)
   if (!dir.exists(dirname(full))) {
     rlang::abort(c(

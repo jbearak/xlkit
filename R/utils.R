@@ -78,7 +78,9 @@ closest <- function(x, choices) {
   # and a name longer than Excel's longest defined name (255 characters)
   # is offered no guess.
   choices <- choices[!is.na(choices) & abs(nchar(choices) - nchar(x)) <= limit]
-  if (length(choices) == 0) return(NULL)
+  # Nor is a guess made when there are so many names that comparing them
+  # all would keep R busy.
+  if (length(choices) == 0 || sum(nchar(choices)) * nchar(x) > 1e6) return(NULL)
   d <- vapply(choices, edit_distance, numeric(1), b = x, USE.NAMES = FALSE)
   if (min(d) > limit) return(NULL)
   choices[[which.min(d)]]
