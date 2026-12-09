@@ -1231,7 +1231,10 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             // cell of the old table would take as long as its area, which
             // the file states.
             for (r, c) in splice::filled_cells(&sheet_xml, t.rect).map_err(splice_failure)? {
-                if !contains(new, r, c) && written.insert((r, c)) {
+                if contains(new, r, c) {
+                    continue;
+                }
+                if written.insert((r, c)) {
                     edits.push(Edit {
                         row: r,
                         col: c,
@@ -1240,6 +1243,11 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                     fmts.push(-1);
                     dcs.push(0);
                     vals.push(0.0);
+                } else if let Some(&i) = last_at.get(&(r, c)) {
+                    // A cell only restyled by this call is still cleared.
+                    if edits[i].value == Value::Restyle {
+                        edits[i].value = Value::Blank;
+                    }
                 }
             }
         }

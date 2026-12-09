@@ -289,3 +289,18 @@ test_that("an added sheet's part does not differ from another only in case", {
   expect_true("xl/worksheets/sheet2.xml" %in% names(zip_parts(path)))
 })
 
+
+test_that("an array formula or merged range written in lower case still guards its cells", {
+  path <- temp_copy(fixture("lower-ranges.xlsx"))
+  before <- zip_parts(path)
+  expect_error(write_cells(path, "Births", A2 = 5), "part of an array formula over A1:A2")
+  expect_error(write_cells(path, "Births", D1 = 42), "inside the merged range C1:D1")
+  expect_identical(zip_parts(path), before)
+})
+
+test_that("a merged range whose ref cannot be read stops the edit", {
+  path <- temp_copy(fixture("unreadable-merge.xlsx"))
+  before <- zip_parts(path)
+  expect_error(write_cells(path, "Births", F9 = 5), "range \\(ref\\) of a merged range or formula cannot be read")
+  expect_identical(zip_parts(path), before)
+})

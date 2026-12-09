@@ -117,3 +117,14 @@ test_that("writing a table at an Excel table's top-left cell resizes it", {
   seen <- openpyxl(path)
   expect_identical(nrow(seen$sheets), 2L)
 })
+
+test_that("a cell a smaller table leaves is cleared even when the call styles it", {
+  path <- temp_copy(fixture("features.xlsx"))
+  births <- data.frame(year = 2019:2024, births = c(3747540L, 3613647L, 3664292L, 3667758L, 3596017L, 3622673L))
+  write_sheet(births, path, sheet = "Data", at = "A1")
+  write_sheet(births[1:2, ], path, sheet = "Data", at = "A1", styles = list(A5 = xl_style(bold = TRUE)))
+  got <- read_xlsx(path, sheet = "Data", range = "A1:B7")
+  expect_identical(got$year, c(2019L, 2020L, rep(NA, 4)))
+  skip_if_no_openpyxl()
+  expect_true(xl_cell(openpyxl(path), "A5", "Data")$bold)
+})

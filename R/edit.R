@@ -406,7 +406,8 @@ refusal_reasons <- c(
   "markup-compatibility-alternate-content" = "its cells are inside markup-compatibility alternatives (mc:AlternateContent), and which one applies is the reading program's choice",
   "foreign-worksheet-namespace" = "its XML is not in a SpreadsheetML namespace",
   "missing-cell-reference" = "a cell has no reference (r), so only the order of the cells says where it is",
-  "invalid-cell-reference" = "a cell's reference (r) is not one Excel writes, such as A01 or a1"
+  "invalid-cell-reference" = "a cell's reference (r) is not one Excel writes, such as A01 or a1",
+  "invalid-range-reference" = "the range (ref) of a merged range or formula cannot be read, so which cells it covers is unknown"
 )
 
 grouped_what <- c(shared = "a shared formula", array = "an array formula", dataTable = "a data table")

@@ -25,6 +25,7 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils.datetime import CALENDAR_MAC_1904
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -946,6 +947,34 @@ def hostile():
         return data
 
     save(wb, os.path.join(FIXTURES, "same-name.xlsx"), same_name)
+
+    # An array formula and a merged range whose refs are in lower case, as
+    # openpyxl reads them, and a merged range whose ref cannot be read.
+    def ranges_book():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        ws["B1"], ws["B2"] = 105, 98
+        ws["A1"] = ArrayFormula(ref="A1:A2", text="=B1:B2*2")
+        ws["C1"] = "Births"
+        ws.merge_cells("C1:D1")
+        return wb
+
+    def lower_ranges(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'ref="A1:A2"' in data and b'ref="C1:D1"' in data
+            data = data.replace(b'ref="A1:A2"', b'ref="a1:a2"').replace(b'ref="C1:D1"', b'ref="c1:d1"')
+        return data
+
+    save(ranges_book(), os.path.join(FIXTURES, "lower-ranges.xlsx"), lower_ranges)
+
+    def unreadable_merge(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'ref="C1:D1"' in data
+            data = data.replace(b'ref="C1:D1"', b'ref="C1:D"')
+        return data
+
+    save(ranges_book(), os.path.join(FIXTURES, "unreadable-merge.xlsx"), unreadable_merge)
 
 
 def scoped_names():
