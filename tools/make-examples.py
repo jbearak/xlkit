@@ -16,6 +16,7 @@ import datetime as dt
 import io
 import os
 import re
+import struct
 import sys
 import zipfile
 
@@ -624,6 +625,90 @@ def inherited():
     print("wrote", os.path.relpath(out_path, ROOT))
 
 
+def hostile():
+    """Small workbooks that claim far more than they hold, which xlkit
+    must refuse or handle without running out of memory or time."""
+    # Two births counts at opposite corners of the sheet: a block of
+    # 17 billion cells, nearly all empty.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sparse"
+    ws["A1"] = 120
+    ws["XFD1048576"] = 98
+    save(wb, os.path.join(FIXTURES, "sparse.xlsx"))
+
+    # Two shared strings whose part says there are a hundred trillion.
+    # openpyxl writes the strings inline, so they are moved into the part.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws["A1"], ws["A2"] = "births", "deaths"
+    sst = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" '
+        b'uniqueCount="100000000000000"><si><t>births</t></si><si><t>deaths</t></si></sst>'
+    )
+
+    def count(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            for i, text in enumerate([b"births", b"deaths"]):
+                old = b't="inlineStr"><is><t>' + text + b"</t></is>"
+                assert old in data
+                data = data.replace(old, b't="s"><v>' + str(i).encode() + b"</v>")
+        elif name == "xl/_rels/workbook.xml.rels":
+            data = data.replace(b"</Relationships>", (
+                b'<Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'))
+        elif name == "[Content_Types].xml":
+            data = data.replace(b"</Types>", (
+                b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+                b'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'))
+        return data
+
+    save(wb, os.path.join(FIXTURES, "sst-count.xlsx"), count, [("xl/sharedStrings.xml", sst)])
+
+    # An Excel table that says it covers the whole sheet.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["year", "births"])
+    for year, births in [(2021, 120), (2022, 98), (2023, 105)]:
+        ws.append([year, births])
+    ws.add_table(Table(displayName="Births", ref="A1:B4"))
+
+    def whole(name, data):
+        if name.startswith("xl/tables/"):
+            data = data.replace(b'ref="A1:B4"', b'ref="A1:XFD1048576"')
+        return data
+
+    save(wb, os.path.join(FIXTURES, "big-table.xlsx"), whole)
+
+    # A workbook part whose zip entry says it is a pebibyte when unzipped
+    # (in a ZIP64 extra field), though it is a few hundred bytes.
+    wb = openpyxl.Workbook()
+    wb.active.title = "Sheet1"
+    wb.active["A1"] = 120
+    path = os.path.join(FIXTURES, "zip64-size.xlsx")
+    save(wb, path)
+    b = bytearray(open(path, "rb").read())
+    end = b.rfind(b"PK\x05\x06")
+    cd_size, cd_off = struct.unpack("<II", b[end + 12:end + 20])
+    i = cd_off
+    while True:
+        assert b[i:i + 4] == b"PK\x01\x02"
+        nlen, elen, clen = struct.unpack("<HHH", b[i + 28:i + 34])
+        if b[i + 46:i + 46 + nlen] == b"xl/workbook.xml":
+            break
+        i += 46 + nlen + elen + clen
+    b[i + 24:i + 28] = struct.pack("<I", 0xFFFFFFFF)
+    b[i + 30:i + 32] = struct.pack("<H", elen + 12)
+    at = i + 46 + nlen + elen
+    b[at:at] = struct.pack("<HHQ", 1, 8, 1 << 50)
+    b[end + 12 + 12:end + 16 + 12] = struct.pack("<I", cd_size + 12)
+    with open(path, "wb") as f:
+        f.write(b)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -639,6 +724,7 @@ def main():
     features()
     unsafe()
     inherited()
+    hostile()
 
 
 if __name__ == "__main__":

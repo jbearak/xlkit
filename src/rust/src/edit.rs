@@ -205,9 +205,20 @@ impl Package {
         let Ok(mut f) = self.zip.by_name(name) else {
             return Ok(None);
         };
-        let mut out = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut out)
+        // The size is the file's word, so room is set aside for no more
+        // than a mebibyte up front, and no more than that size is read: a
+        // part claiming petabytes would otherwise end the R session.
+        let size = f.size();
+        let mut out = Vec::with_capacity(size.min(1 << 20) as usize);
+        (&mut f)
+            .take(size.saturating_add(1))
+            .read_to_end(&mut out)
             .map_err(|e| Failure::Corrupt(format!("{name}: {e}")))?;
+        if out.len() as u64 > size {
+            return Err(Failure::Corrupt(format!(
+                "{name}: it holds more than the {size} bytes its zip entry says"
+            )));
+        }
         Ok(Some(out))
     }
 }
@@ -1023,18 +1034,19 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 continue;
             }
             let new = t.new_rect.unwrap_or(t.rect);
-            for r in t.rect[0]..=t.rect[2] {
-                for c in t.rect[1]..=t.rect[3] {
-                    if !contains(new, r, c) && written.insert((r, c)) {
-                        edits.push(Edit {
-                            row: r,
-                            col: c,
-                            value: Value::Blank,
-                        });
-                        fmts.push(-1);
-                        dcs.push(0);
-                        vals.push(0.0);
-                    }
+            // Only cells that hold something need clearing; walking every
+            // cell of the old table would take as long as its area, which
+            // the file states.
+            for (r, c) in splice::filled_cells(&sheet_xml, t.rect).map_err(splice_failure)? {
+                if !contains(new, r, c) && written.insert((r, c)) {
+                    edits.push(Edit {
+                        row: r,
+                        col: c,
+                        value: Value::Blank,
+                    });
+                    fmts.push(-1);
+                    dcs.push(0);
+                    vals.push(0.0);
                 }
             }
         }
@@ -1361,7 +1373,7 @@ fn write_package(
 ) -> Result<(), Failure> {
     let io = |e: std::io::Error| Failure::Write(e.to_string());
     let z = |e: zip::result::ZipError| Failure::Write(e.to_string());
-    let file = File::create(dst).map_err(io)?;
+    let file = crate::staging_file(dst).map_err(io)?;
     let mut w = ZipWriter::new(std::io::BufWriter::new(file));
     for i in 0..pkg.zip.len() {
         let f = pkg

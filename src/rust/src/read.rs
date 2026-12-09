@@ -74,8 +74,100 @@ fn failure(e: XlsxError) -> Failure {
 }
 
 pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
+    use std::io::{Seek, SeekFrom};
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-    Xlsx::new(BufReader::new(file)).map_err(failure)
+    let mut reader = BufReader::new(file);
+    check_shared_strings(&mut reader)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Failure::Io(e.to_string()))?;
+    Xlsx::new(reader).map_err(failure)
+}
+
+/// Refuse a shared-strings part that claims more strings than it could
+/// hold. calamine sets aside room for the count the part declares before
+/// reading a string, so a small file declaring trillions would end the R
+/// session. Each string takes at least five bytes (`<si/>`), and deflate
+/// expands a byte at most 1032-fold, which bounds the count by the part's
+/// compressed size, and that by the file's.
+fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
+    use quick_xml::events::Event;
+    let file_len = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
+        return Ok(()); // calamine says why
+    };
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index(i) else { continue };
+        let named = f
+            .name()
+            .is_ok_and(|n| n.to_ascii_lowercase().ends_with("sharedstrings.xml"));
+        if !named {
+            continue;
+        }
+        let most = f.compressed_size().min(file_len).saturating_mul(1032) / 5 + 1024;
+        // Read up to the `sst` element, as calamine does, however far in
+        // it is.
+        // calamine's settings, so the scan fails only where calamine would.
+        let mut xml = quick_xml::Reader::from_reader(BufReader::new(f));
+        let config = xml.config_mut();
+        config.check_end_names = false;
+        config.trim_text(false);
+        config.check_comments = false;
+        config.expand_empty_elements = true;
+        let mut buf = Vec::new();
+        loop {
+            match xml.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sst" => {
+                    // The largest number after any `uniqueCount` key in the
+                    // tag, so the check covers whichever one calamine reads.
+                    let count = largest_count(e.as_ref().as_bytes());
+                    if count > most {
+                        return Err(Failure::Corrupt(format!(
+                            "its shared strings claim {count} strings, more than the part can hold"
+                        )));
+                    }
+                    break;
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => return Err(Failure::Corrupt(format!("its shared strings: {e}"))),
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
+/// The largest of the numbers that follow `uniqueCount=` in a tag, with
+/// any spaces or control characters around the `=` and any quote; 0 if
+/// there is none. A count is only digits (calamine refuses anything
+/// else), so each is read up to its first other byte, and the scan is
+/// linear.
+fn largest_count(tag: &[u8]) -> u64 {
+    let key = b"uniqueCount";
+    let space = |b: u8| b <= b' ';
+    let mut most = 0u64;
+    let mut at = 0;
+    while let Some(i) = tag[at..].windows(key.len()).position(|w| w == key) {
+        let mut j = at + i + key.len();
+        while j < tag.len() && space(tag[j]) {
+            j += 1;
+        }
+        if tag.get(j) == Some(&b'=') {
+            j += 1;
+            while j < tag.len() && (space(tag[j]) || tag[j] == b'"' || tag[j] == b'\'') {
+                j += 1;
+            }
+            let mut n = 0u64;
+            while j < tag.len() && tag[j].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((tag[j] - b'0') as u64);
+                j += 1;
+            }
+            most = most.max(n);
+        }
+        at = j;
+    }
+    most
 }
 
 /// The sheets of a workbook in tab order, whether each is a worksheet,
@@ -179,7 +271,6 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
         return Err(Failure::NotWorksheet(sheet.to_string()));
     }
     let is_1904 = wb.has_1904_epoch();
-    let range = wb.worksheet_range(sheet).map_err(failure)?;
     let styles = wb.worksheet_style(sheet).map_err(failure)?;
     let merged = wb.merge_cells_by_sheet_name(sheet).map_err(failure)?;
 
@@ -205,82 +296,106 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
             })
             .collect(),
     };
-    let start = match range.start() {
-        Some(s) => s,
-        None => return Ok(grid),
-    };
-    let (height, width) = range.get_size();
 
-    // Classify each cell, then crop to the cells that hold something:
-    // calamine's range can include text that is only spaces.
+    // Classify each cell as it streams past, keeping only those that hold
+    // something (calamine can give text that is only spaces). A dense
+    // block is made only once the cells' extent is known to be sane:
+    // two cells far apart in a small file would otherwise ask for
+    // billions of empty ones.
     let mut cache: HashMap<(String, Option<u32>), Classified> = HashMap::new();
-    let mut cells: Vec<(u8, u8, f64, String)> = Vec::with_capacity(height * width);
-    let (mut r0, mut c0, mut r1, mut c1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-    for r in 0..height {
-        for c in 0..width {
-            let pos = (start.0 + r as u32, start.1 + c as u32);
-            let cell = match range.get((r, c)) {
-                Some(value) => convert(
-                    value,
-                    |v| {
-                        let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
-                        match style {
-                            Some(nf) => cache
-                                .entry((nf.format_code.clone(), nf.format_id))
-                                .or_insert_with(|| classify(&nf.format_code, nf.format_id))
-                                .for_value(v),
-                            None => Format {
-                                kind: NumberKind::Number,
-                                pad: 0,
-                            },
-                        }
+    let mut cells: Vec<((u32, u32), Converted)> = Vec::new();
+    let (mut r0, mut c0, mut r1, mut c1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut reader = wb.worksheet_cells_reader(sheet).map_err(failure)?;
+    while let Some(cell) = reader.next_cell().map_err(failure)? {
+        let pos = cell.get_position();
+        let value: Data = cell.get_value().clone().into();
+        let converted = convert(
+            &value,
+            |v| {
+                let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
+                match style {
+                    Some(nf) => cache
+                        .entry((nf.format_code.clone(), nf.format_id))
+                        .or_insert_with(|| classify(&nf.format_code, nf.format_id))
+                        .for_value(v),
+                    None => Format {
+                        kind: NumberKind::Number,
+                        pad: 0,
                     },
-                    is_1904,
-                ),
-                None => (EMPTY, 0, f64::NAN, String::new()),
-            };
-            if cell.0 != EMPTY {
-                r0 = r0.min(r);
-                c0 = c0.min(c);
-                r1 = r1.max(r);
-                c1 = c1.max(c);
-            }
-            cells.push(cell);
+                }
+            },
+            is_1904,
+        );
+        if converted.0 == EMPTY {
+            continue;
         }
+        r0 = r0.min(pos.0);
+        c0 = c0.min(pos.1);
+        r1 = r1.max(pos.0);
+        c1 = c1.max(pos.1);
+        cells.push((pos, converted));
     }
-    if r0 == usize::MAX {
+    drop(reader);
+    if cells.is_empty() {
         return Ok(grid);
     }
-    let nrow = r1 - r0 + 1;
-    let ncol = c1 - c0 + 1;
-    grid.first_row = (start.0 as usize + r0 + 1) as i32;
-    grid.first_col = (start.1 as usize + c0 + 1) as i32;
+    let nrow = (r1 - r0) as usize + 1;
+    let ncol = (c1 - c0) as usize + 1;
+    let n = nrow as u64 * ncol as u64;
+    if too_sparse(n, distinct(&cells, n)) {
+        return Err(Failure::Corrupt(format!(
+            "sheet \"{sheet}\" spans {}, {n} cells, but only {} of them hold anything",
+            crate::splice::range_ref([r0, c0, r1, c1]),
+            distinct(&cells, u64::MAX)
+        )));
+    }
+    let n = n as usize;
+    grid.first_row = r0 as i32 + 1;
+    grid.first_col = c0 as i32 + 1;
     grid.nrow = nrow;
     grid.ncol = ncol;
-    let n = nrow * ncol;
-    grid.kinds.reserve(n);
-    grid.pads.reserve(n);
-    grid.numbers.reserve(n);
-    grid.texts.reserve(n);
-    for c in c0..=c1 {
-        for r in r0..=r1 {
-            let (kind, pad, number, text) = std::mem::take(&mut cells[r * width + c]);
-            grid.kinds.push(kind);
-            grid.pads.push(pad);
-            grid.numbers.push(number);
-            grid.texts.push(text);
-        }
+    grid.kinds = vec![EMPTY; n];
+    grid.pads = vec![0; n];
+    grid.numbers = vec![f64::NAN; n];
+    grid.texts = vec![String::new(); n];
+    // Column-major; a cell the file repeats takes its last value.
+    for ((r, c), (kind, pad, number, text)) in cells {
+        let i = (c - c0) as usize * nrow + (r - r0) as usize;
+        grid.kinds[i] = kind;
+        grid.pads[i] = pad;
+        grid.numbers[i] = number;
+        grid.texts[i] = text;
     }
     Ok(grid)
 }
 
+/// How many of the cells have positions of their own, counted only when
+/// `area` is large enough for it to matter: a file can repeat a cell.
+fn distinct(cells: &[((u32, u32), Converted)], area: u64) -> u64 {
+    if area <= 10_000_000 {
+        return cells.len() as u64;
+    }
+    let mut pos: Vec<(u32, u32)> = cells.iter().map(|c| c.0).collect();
+    pos.sort_unstable();
+    pos.dedup();
+    pos.len() as u64
+}
+
+/// Whether a sheet's used cells, `area` of them from its first filled
+/// cell to its last, are too many to lay out for the `filled` that hold
+/// something. R counts them with 32-bit integers; and past ten million,
+/// at least one cell in sixteen must hold something, so a small file
+/// cannot ask for far more memory than its own cells take.
+fn too_sparse(area: u64, filled: u64) -> bool {
+    area > i32::MAX as u64 || (area > 10_000_000 && area > filled.saturating_mul(16))
+}
+
+/// A cell as R sees it: kind, pad, number and text.
+type Converted = (u8, u8, f64, String);
+
 /// One cell as (kind, pad, number, text). `format` gives the cell's
 /// number format; it is looked up only for numbers.
-fn convert(
-    value: &Data,
-    format: impl FnOnce(f64) -> Format,
-    is_1904: bool,
-) -> (u8, u8, f64, String) {
+fn convert(value: &Data, format: impl FnOnce(f64) -> Format, is_1904: bool) -> Converted {
     let number = |x: f64, format: Format| (format.kind as u8, format.pad, x, String::new());
     match value {
         Data::Empty => (EMPTY, 0, f64::NAN, String::new()),
@@ -370,6 +485,25 @@ fn iso_serial(text: &str, is_1904: bool) -> Option<(f64, bool)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn largest_count_covers_every_unique_count_key() {
+        assert_eq!(largest_count(b"sst count=\"9\""), 0);
+        assert_eq!(largest_count(b"sst uniqueCount=\"2\""), 2);
+        assert_eq!(
+            largest_count(b"sst x:uniqueCount=\"5\" uniqueCount = '700'"),
+            700
+        );
+        assert_eq!(
+            largest_count(b"sst uniqueCount=\"99999999999999999999999\""),
+            u64::MAX
+        );
+        assert_eq!(largest_count(b"sst uniqueCount\x0c=\x0c\"800\""), 800);
+        // A value full of the key is read once, not once per key.
+        let long = format!("sst a=\"{}\"", "uniqueCount=1".repeat(200_000));
+        assert_eq!(largest_count(long.as_bytes()), 1);
+    }
+
     use super::*;
 
     #[test]

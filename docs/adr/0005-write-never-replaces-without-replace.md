@@ -8,7 +8,10 @@ so a translated do-file keeps its `replace` as `replace = TRUE`.
 
 With `replace = TRUE`, the new workbook is written to a temporary file
 in the same directory and then renamed over `path`, so an error leaves
-the old file as it was.
+the old file as it was. The temporary file is readable only by its
+owner until, just before the rename, it takes the permissions of the
+file it replaces. `write_sheet()` and `write_cells()` replace a workbook
+the same way.
 
 ## Considered options
 
