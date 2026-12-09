@@ -191,16 +191,64 @@ pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
 /// small file be read as many large sheets: `read_sheets()` reads each
 /// sheet it lists, so thousands of sheets that are all one part, or all
 /// named as one large sheet is, would each read that sheet again.
+///
+/// calamine finds parts whatever the case of their names, and its
+/// workbook through the package's relationships, so this refuses a file
+/// with two parts whose names differ only in case, and one whose workbook
+/// is not `xl/workbook.xml`: the sheets checked here are then the sheets
+/// calamine reads.
 pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failure> {
-    let workbook = "xl/workbook.xml";
-    if zip.index_for_name(workbook).is_none() {
-        return Ok(()); // calamine says what is wrong
+    let mut lower: HashMap<String, String> = HashMap::new();
+    for i in 0..zip.len() {
+        let Ok(f) = zip.by_index_raw(i) else { continue };
+        let Ok(name) = f.name().map(|n| n.into_owned()) else {
+            continue;
+        };
+        if let Some(other) = lower.insert(name.to_ascii_lowercase(), name.clone()) {
+            return Err(Failure::Corrupt(format!(
+                "it has parts named {other} and {name}, which differ only in case"
+            )));
+        }
     }
-    let wb_rels = rels(zip, workbook);
+    let actual = |p: &str| lower.get(&p.to_ascii_lowercase()).cloned();
+    if let Some(root_rels) = actual("_rels/.rels") {
+        let mut target = None;
+        each_element(zip, &root_rels, "Relationship", &["Type", "Target"], |r| {
+            if let [Some(typ), Some(t)] = r.as_slice() {
+                if typ.ends_with("/relationships/officeDocument") {
+                    target = Some(t.clone());
+                }
+            }
+            true
+        });
+        if let Some(t) = target {
+            if !t
+                .strip_prefix('/')
+                .unwrap_or(&t)
+                .eq_ignore_ascii_case("xl/workbook.xml")
+            {
+                return Err(Failure::Corrupt(format!(
+                    "its workbook is the part {t}, and xlkit reads only xl/workbook.xml"
+                )));
+            }
+        }
+    }
+    let Some(workbook) = actual("xl/workbook.xml") else {
+        return Ok(()); // calamine says what is wrong
+    };
+    let mut wb_rels = HashMap::new();
+    if let Some(rels_part) = actual("xl/_rels/workbook.xml.rels") {
+        each_element(zip, &rels_part, "Relationship", &["Id", "Target"], |r| {
+            if let [Some(id), Some(target)] = r.as_slice() {
+                wb_rels.insert(id.clone(), resolve("xl", target).to_ascii_lowercase());
+            }
+            true
+        });
+    }
     let mut names = HashSet::new();
     let mut parts: HashMap<String, String> = HashMap::new();
     let mut failure = None;
-    each_element(zip, workbook, "sheet", &["name", "r:id", "id"], |s| {
+    each_element(zip, &workbook, "sheet", &["name", "r:id", "id"], |s| {
         let [Some(name), rid, id] = s.as_slice() else {
             return true;
         };
@@ -211,8 +259,7 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
         let part = rid
             .as_ref()
             .or(id.as_ref())
-            .and_then(|rid| wb_rels.get(rid))
-            .map(|(_, target)| target.clone());
+            .and_then(|rid| wb_rels.get(rid));
         if let Some(part) = part {
             if let Some(other) = parts.insert(part.clone(), name.clone()) {
                 failure = Some(format!(
@@ -262,12 +309,10 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
         if !seen_parts.insert(sheet_part.clone()) {
             continue;
         }
-        let mut targets: Vec<String> = rels(&mut zip, sheet_part)
+        let targets = rels(&mut zip, sheet_part)
             .into_values()
             .filter(|(typ, _)| typ.ends_with("/table"))
-            .map(|(_, target)| target)
-            .collect();
-        targets.sort();
+            .map(|(_, target)| target);
         for target in targets {
             if !seen_tables.insert(target.clone()) {
                 continue;
@@ -385,6 +430,75 @@ mod tests {
         assert_eq!(found[0].name, "Births");
         assert_eq!(found[0].sheet, "A");
         assert_eq!(found[0].cells, [1, 1, 3, 2]);
+    }
+
+    #[test]
+    fn sheets_are_checked_where_calamine_finds_them() {
+        use std::io::Write;
+        let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let check = |parts: &[(&str, String)]| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, body) in parts {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            let mut zip = ZipArchive::new(zip.finish().unwrap()).unwrap();
+            check_sheets(&mut zip).err().map(|e| e.message())
+        };
+        let root = |target: &str| {
+            format!(
+                r#"<Relationships><Relationship Id="rId1" Type="{r}/officeDocument" Target="{target}"/></Relationships>"#
+            )
+        };
+        let wb = format!(
+            r#"<workbook xmlns:r="{r}"><sheets><sheet name="A" r:id="rId1"/><sheet name="B" r:id="rId2"/></sheets></workbook>"#
+        );
+        let wb_rels = |a: &str, b: &str| {
+            format!(
+                r#"<Relationships><Relationship Id="rId1" Target="{a}"/><Relationship Id="rId2" Target="{b}"/></Relationships>"#
+            )
+        };
+        let fine = check(&[
+            ("_rels/.rels", root("xl/workbook.xml")),
+            ("xl/workbook.xml", wb.clone()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                wb_rels("worksheets/sheet1.xml", "worksheets/sheet2.xml"),
+            ),
+        ]);
+        assert_eq!(fine, None);
+        // Two targets that differ only in case are one part to calamine.
+        let shared = check(&[
+            ("_rels/.rels", root("/xl/workbook.xml")),
+            ("xl/workbook.xml", wb.clone()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                wb_rels("worksheets/sheet1.xml", "WORKSHEETS/Sheet1.xml"),
+            ),
+        ]);
+        assert!(shared.unwrap().contains("are both the part"));
+        // So are a workbook's relationships under another case.
+        let upper = check(&[
+            ("xl/workbook.xml", wb.clone()),
+            (
+                "XL/_RELS/workbook.xml.rels",
+                wb_rels("worksheets/sheet1.xml", "worksheets/sheet1.xml"),
+            ),
+        ]);
+        assert!(upper.unwrap().contains("are both the part"));
+        let twice = check(&[
+            ("xl/workbook.xml", wb.clone()),
+            ("XL/workbook.xml", wb.clone()),
+        ]);
+        assert!(twice.unwrap().contains("differ only in case"));
+        let elsewhere = check(&[
+            ("_rels/.rels", root("xl/real.xml")),
+            ("xl/workbook.xml", wb),
+        ]);
+        assert!(elsewhere
+            .unwrap()
+            .contains("its workbook is the part xl/real.xml"));
     }
 
     #[test]

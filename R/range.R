@@ -110,19 +110,19 @@ resolve_name <- function(name, path, call, want = NULL, seen = NULL) {
     names <- seen$names
   }
   hit <- which(tolower(names$name) == tolower(name))
-  if (length(hit) > 1) {
+  if (length(hit)) {
     own <- if (!is.null(want)) hit[names$scope[hit] == want - 1L] else integer()
     global <- hit[names$scope[hit] == -1L]
     if (!length(own) && !length(global)) {
       # Each belongs to another sheet, so none is the one Excel would use
-      # on this sheet, and taking the first would read whichever sheet's
-      # name the file happens to list first.
+      # on this sheet.
       tabs <- workbook_info(path, call)$names
       at <- unique(names$scope[hit] + 1L)
       sheets <- ifelse(at <= length(tabs), dquote(tabs[pmin(at, length(tabs))]), at)
       on <- if (is.null(want)) "" else paste0(", not to sheet ", dquote(tabs[[want]]))
       rlang::abort(c(
-        paste0("The defined name ", dquote(name), " belongs to sheets ", and_list(sheets), on, "."),
+        paste0("The defined name ", dquote(name), " belongs to ", if (length(sheets) == 1) "sheet " else "sheets ",
+               and_list(sheets), on, "."),
         i = paste0("Give the sheet whose name to read, such as `sheet = ", sheets[[1]], "`.")
       ), call = call)
     }

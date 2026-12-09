@@ -967,6 +967,8 @@ def scoped_names():
     wb.defined_names["FirstYear"] = DefinedName("FirstYear", attr_text="B!$A$2")
     # Excel matches sheet names in either case.
     wb.defined_names["LowerB"] = DefinedName("LowerB", attr_text="b!$A$1:$B$3")
+    # A name only A has.
+    a.defined_names.add(DefinedName("OnlyA", attr_text="A!$A$1:$B$2"))
     # A sheet with no name of its own.
     c = wb.create_sheet("C")
     c.append(["year", "births"])

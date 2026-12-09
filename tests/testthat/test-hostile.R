@@ -204,3 +204,23 @@ test_that("a name that belongs only to other sheets is refused, not read from th
     "The defined name \"LocalBlock\" belongs to sheets \"A\" and \"B\", not to sheet \"C\"."
   )
 })
+
+test_that("a name only another sheet has is refused", {
+  path <- fixture("scoped-names.xlsx")
+  expect_identical(read_xlsx(path, sheet = "A", range = "OnlyA")$year, 2021L)
+  expect_error(
+    read_xlsx(path, sheet = "B", range = "OnlyA"),
+    "The defined name \"OnlyA\" belongs to sheet \"A\", not to sheet \"B\"."
+  )
+})
+
+test_that("read_sheets() reads each sheet once, whatever the range names", {
+  path <- fixture("scoped-names.xlsx")
+  expect_identical(lapply(read_sheets(path, sheets = c("A", "B"), range = "Other"), `[[`, "year"),
+                   list(A = c(2023L, 2024L), B = c(2021L, 2022L)))
+  expect_error(
+    read_sheets(path, range = "FirstYear", header = FALSE),
+    "`range = \"FirstYear\"` on sheet \"B\" reads sheet \"B\", which `read_sheets()` has read already.",
+    fixed = TRUE
+  )
+})

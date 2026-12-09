@@ -46,6 +46,7 @@ read_sheets <- function(path, sheets = NULL, ...) {
   seen$filled <- 0
   seen$info <- info
   seen$full <- full
+  seen$read <- logical(length(info$names))
   out <- lapply(chosen, function(s) {
     read_one(path, s, args$range, args$header, args$names, args$types, args$na, args$dates,
              call = call, context = if (length(chosen) > 1) s else NULL, seen = seen)

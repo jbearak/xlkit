@@ -119,7 +119,22 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
       sheet <- if (is.na(i)) r$sheet else info$names[[i]]
     }
   }
+  asked <- sheet
   sheet_name <- resolve_sheet(sheet, info, file, call)
+  if (!is.null(seen)) {
+    # read_sheets() reads each sheet once. A range that names another
+    # sheet could otherwise have thousands of sheets each read one large
+    # sheet again.
+    at <- match(sheet_name, info$names)
+    if (!is.null(r$sheet) && isTRUE(seen$read[at])) {
+      rlang::abort(c(
+        paste0("`range = ", dquote(range), "` on sheet ", dquote(asked), " reads sheet ", dquote(sheet_name),
+               ", which `read_sheets()` has read already."),
+        i = paste0("Read it once with `read_xlsx(path, sheet = ", dquote(asked), ", range = ", dquote(range), ")`.")
+      ), call = call)
+    }
+    seen$read[at] <- TRUE
+  }
   g <- read_grid(full, sheet_name, call, seen)
   rect <- resolve_rect(g, r, header, sheet_name, call, seen)
   if (is.null(rect)) return(with_problems(tibble::tibble(), empty_problems()))
