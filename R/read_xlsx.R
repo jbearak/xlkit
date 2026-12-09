@@ -102,7 +102,14 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
   r <- NULL
   if (!is.null(range)) {
     r <- parse_range(range, call)
-    if (!is.null(r$name)) r <- resolve_name(r$name, full, call)
+    if (!is.null(r$name)) {
+      want <- if (is.character(sheet)) {
+        sheet
+      } else if (is.numeric(sheet) && length(sheet) == 1 && !is.na(sheet) && sheet %in% seq_along(info$names)) {
+        info$names[[sheet]]
+      }
+      r <- resolve_name(r$name, full, call, want)
+    }
     # An Excel table made without a header row has none to read.
     if (identical(r$table_header_rows, 0L) && isTRUE(header)) header <- FALSE
     if (!is.null(r$sheet)) sheet <- r$sheet

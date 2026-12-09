@@ -98,9 +98,19 @@ check_limits <- function(r, range, call) {
 }
 
 # Where a table or defined name points: list(sheet, r1, c1, r2, c2).
-resolve_name <- function(name, path, call) {
+# Sheets can each have a name of their own with the same spelling; then
+# the one on sheet `want` is taken, if there is one.
+resolve_name <- function(name, path, call, want = NULL) {
   names <- workbook_names(path, call)
   hit <- which(tolower(names$name) == tolower(name))
+  if (length(hit) > 1 && !is.null(want)) {
+    on <- vapply(hit, function(k) {
+      if (!nzchar(names$formula[[k]])) return(identical(names$sheet[[k]], want))
+      r <- tryCatch(parse_range(sub("^=", "", names$formula[[k]]), call = NULL), error = function(e) NULL)
+      identical(r$sheet, want)
+    }, logical(1))
+    if (any(on)) hit <- hit[on]
+  }
   if (length(hit) == 0) {
     msg <- paste0(basename(path), " has no Excel table or defined name ", dquote(name), ".")
     guess <- closest(name, names$name)
@@ -123,6 +133,13 @@ resolve_name <- function(name, path, call) {
       paste0("The defined name ", dquote(name), " is not a range of cells; it is ", formula, "."),
       i = "Give the range as Excel shows it, such as \"B5:F40\"."
     ), call = call)
+  }
+  # A name for one cell is that cell, not the block from it to the
+  # sheet's last cell that "B5" means as a `range`.
+  if (identical(r$form, "corner")) {
+    r$r2 <- r$r1
+    r$c2 <- r$c1
+    r$form <- "cells"
   }
   r$text <- name
   r$named <- TRUE

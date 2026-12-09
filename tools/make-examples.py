@@ -766,6 +766,22 @@ def hostile():
         f.write(b)
 
 
+def scoped_names():
+    """Births by year on two sheets, each with its own name LocalBlock for
+    its block, and a workbook name for the first year on B."""
+    wb = openpyxl.Workbook()
+    a = wb.active
+    a.title = "A"
+    b = wb.create_sheet("B")
+    for ws, rows in [(a, [(2021, 120), (2022, 98)]), (b, [(2023, 105), (2024, 101)])]:
+        ws.append(["year", "births"])
+        for row in rows:
+            ws.append(row)
+        ws.defined_names.add(DefinedName("LocalBlock", attr_text=f"{ws.title}!$A$1:$B$3"))
+    wb.defined_names["FirstYear"] = DefinedName("FirstYear", attr_text="B!$A$2")
+    save(wb, os.path.join(FIXTURES, "scoped-names.xlsx"))
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -782,6 +798,7 @@ def main():
     unsafe()
     inherited()
     hostile()
+    scoped_names()
 
 
 if __name__ == "__main__":

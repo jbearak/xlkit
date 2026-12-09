@@ -137,3 +137,16 @@ test_that("a title in row 1 is read as the header, with a warning that says what
   expect_no_warning(read_xlsx(births(), sheet = "Regions"))
   expect_no_warning(read_xlsx(births(), sheet = "Notes"))
 })
+
+test_that("a name each sheet has is read from the sheet asked for", {
+  path <- fixture("scoped-names.xlsx")
+  expect_identical(read_xlsx(path, sheet = "B", range = "LocalBlock")$year, c(2023L, 2024L))
+  expect_identical(read_xlsx(path, sheet = 2, range = "LocalBlock")$year, c(2023L, 2024L))
+  expect_identical(read_xlsx(path, range = "LocalBlock")$year, c(2021L, 2022L))
+})
+
+test_that("a defined name for one cell reads that cell alone", {
+  df <- read_xlsx(fixture("scoped-names.xlsx"), range = "FirstYear", header = FALSE)
+  expect_identical(dim(df), c(1L, 1L))
+  expect_identical(df[[1]], 2023L)
+})
