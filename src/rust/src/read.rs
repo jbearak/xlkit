@@ -118,21 +118,12 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
         loop {
             match xml.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sst" => {
-                    let count = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "uniqueCount")
-                        .map(|a| {
-                            a.value
-                                .bytes()
-                                .filter(|b| b.is_ascii_digit())
-                                .fold(0u64, |n, b| {
-                                    n.saturating_mul(10).saturating_add((b - b'0') as u64)
-                                })
-                        });
-                    if let Some(n) = count.filter(|&n| n > most) {
+                    // The largest number after any `uniqueCount` key in the
+                    // tag, so the check covers whichever one calamine reads.
+                    let count = largest_count(e.as_ref().as_bytes());
+                    if count > most {
                         return Err(Failure::Corrupt(format!(
-                            "its shared strings claim {n} strings, more than the part can hold"
+                            "its shared strings claim {count} strings, more than the part can hold"
                         )));
                     }
                     break;
@@ -145,6 +136,38 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// The largest of the numbers that follow `uniqueCount=` in a tag, with
+/// any spaces around the `=` and any quote; 0 if there is none.
+fn largest_count(tag: &[u8]) -> u64 {
+    let key = b"uniqueCount";
+    let mut most = 0u64;
+    let mut at = 0;
+    while let Some(i) = tag[at..].windows(key.len()).position(|w| w == key) {
+        let mut j = at + i + key.len();
+        at = j;
+        let skip = |j: &mut usize, set: &[u8]| {
+            while *j < tag.len() && set.contains(&tag[*j]) {
+                *j += 1;
+            }
+        };
+        skip(&mut j, b" \t\r\n");
+        if tag.get(j) != Some(&b'=') {
+            continue;
+        }
+        j += 1;
+        skip(&mut j, b" \t\r\n\"'");
+        let mut n = 0u64;
+        while j < tag.len() && !b"\"'".contains(&tag[j]) {
+            if tag[j].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((tag[j] - b'0') as u64);
+            }
+            j += 1;
+        }
+        most = most.max(n);
+    }
+    most
 }
 
 /// The sheets of a workbook in tab order, whether each is a worksheet,
@@ -323,7 +346,7 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
         return Err(Failure::Corrupt(format!(
             "sheet \"{sheet}\" spans {}, {n} cells, but only {} of them hold anything",
             crate::splice::range_ref([r0, c0, r1, c1]),
-            cells.len()
+            distinct(&cells, u64::MAX)
         )));
     }
     let n = n as usize;
@@ -462,6 +485,21 @@ fn iso_serial(text: &str, is_1904: bool) -> Option<(f64, bool)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn largest_count_covers_every_unique_count_key() {
+        assert_eq!(largest_count(b"sst count=\"9\""), 0);
+        assert_eq!(largest_count(b"sst uniqueCount=\"2\""), 2);
+        assert_eq!(
+            largest_count(b"sst x:uniqueCount=\"5\" uniqueCount = '700'"),
+            700
+        );
+        assert_eq!(
+            largest_count(b"sst uniqueCount=\"99999999999999999999999\""),
+            u64::MAX
+        );
+    }
+
     use super::*;
 
     #[test]
