@@ -192,11 +192,9 @@ struct Package {
 impl Package {
     fn open(path: &str) -> Result<Package, Failure> {
         let f = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut zip =
             ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
-        crate::read::check_inflation(&mut zip, file_len)
-            .map_err(|e| Failure::Corrupt(e.message()))?;
+        crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
@@ -1231,7 +1229,10 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             // cell of the old table would take as long as its area, which
             // the file states.
             for (r, c) in splice::filled_cells(&sheet_xml, t.rect).map_err(splice_failure)? {
-                if !contains(new, r, c) && written.insert((r, c)) {
+                if contains(new, r, c) {
+                    continue;
+                }
+                if written.insert((r, c)) {
                     edits.push(Edit {
                         row: r,
                         col: c,
@@ -1240,6 +1241,11 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                     fmts.push(-1);
                     dcs.push(0);
                     vals.push(0.0);
+                } else if let Some(&i) = last_at.get(&(r, c)) {
+                    // A cell only restyled by this call is still cleared.
+                    if edits[i].value == Value::Restyle {
+                        edits[i].value = Value::Blank;
+                    }
                 }
             }
         }
@@ -1252,6 +1258,20 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         .filter(|m| m.len() == 4 && m.iter().all(|&x| x >= 0))
         .map(|m| [m[0] as u32, m[1] as u32, m[2] as u32, m[3] as u32])
         .collect();
+    // Array formulas and data tables, whose results fill cells the sheet
+    // need not store.
+    let arrays: Vec<[u32; 4]> = match (
+        merges.is_empty() || replace || is_new,
+        splice::structure(&sheet_xml).sheet_data,
+    ) {
+        (false, Some(sd)) => splice::grouped(&sheet_xml, sd.inner_start, sd.inner_end)
+            .map_err(splice_failure)?
+            .into_iter()
+            .filter(|(k, _)| *k != "shared")
+            .map(|(_, g)| g)
+            .collect(),
+        _ => Vec::new(),
+    };
     for m in &merges {
         let mut hidden: Vec<(u32, u32)> = edits
             .iter()
@@ -1270,6 +1290,23 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             for cell in splice::filled_cells(&sheet_xml, *m).map_err(splice_failure)? {
                 if cell != (m[0], m[1]) && !emptied.contains(&cell) {
                     hidden.push(cell);
+                }
+            }
+            // The first cell of an array's results under the merge, other
+            // than the merge's top-left, which stays shown.
+            for g in arrays.iter().filter(|g| overlaps(**g, *m)) {
+                let i = [
+                    g[0].max(m[0]),
+                    g[1].max(m[1]),
+                    g[2].min(m[2]),
+                    g[3].min(m[3]),
+                ];
+                if (i[0], i[1]) != (m[0], m[1]) {
+                    hidden.push((i[0], i[1]));
+                } else if i[3] > i[1] {
+                    hidden.push((i[0], i[1] + 1));
+                } else if i[2] > i[0] {
+                    hidden.push((i[0] + 1, i[1]));
                 }
             }
         }

@@ -204,7 +204,32 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<u64, Failure> {
     let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
         return Ok(0); // calamine says why
     };
-    check_inflation(&mut zip, file_len)?;
+    // The parts scanned below are unzipped whole. Each is within its own
+    // inflation limit, but many of them could still take long to scan, so
+    // together they may unzip to room for one styles and one shared
+    // strings part at the file's limit.
+    let mut scanned = 0u64;
+    for i in 0..zip.len() {
+        // The sizes the central directory claims, read before anything
+        // is unzipped.
+        let Ok(f) = zip.by_index_data(i) else {
+            continue;
+        };
+        let named = f.name().is_ok_and(|n| {
+            let n = n.to_ascii_lowercase();
+            n.ends_with("sharedstrings.xml") || n.ends_with("styles.xml")
+        });
+        if named {
+            scanned = scanned.saturating_add(f.size());
+        }
+    }
+    let budget = inflation_limit(file_len).saturating_mul(2);
+    if scanned > budget {
+        return Err(Failure::Corrupt(format!(
+            "its styles and shared strings parts unzip to more than {budget} bytes"
+        )));
+    }
+    check_inflation(&mut zip)?;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
         let named = f
@@ -345,27 +370,28 @@ pub(crate) fn inflation_limit(compressed: u64) -> u64 {
 /// single part (styles, the workbook, a sheet) that xlkit or calamine
 /// reads whole. A part is unzipped here, and only as far as the limit,
 /// only when its zip entry says it is that large; the zip reader never
-/// gives more than an entry says. The zip reader does not check a
-/// compressed size, so it is taken as no more than the bytes from the
-/// entry's header to the next entry's, or to the end of the file
-/// (`file_len`).
+/// gives more than an entry says.
 pub(crate) fn check_inflation<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
-    file_len: u64,
 ) -> Result<(), Failure> {
     use std::io::Read;
-    let mut starts: Vec<u64> = (0..zip.len())
-        .filter_map(|i| zip.by_index_raw(i).ok().map(|f| f.header_start()))
-        .collect();
-    starts.sort_unstable();
+    // Entries whose bytes overlap, headers included, are refused: an edit
+    // copies each entry, and the checks below unzip each, so a small file
+    // listing one large part many times over would be copied or unzipped
+    // once per listing. With none overlapping, each compressed size is
+    // bounded by the bytes up to the next entry.
+    match zip.has_overlapping_entries() {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(Failure::Corrupt(
+                "its zip entries overlap, so the same bytes would be read as several parts".into(),
+            ))
+        }
+        Err(e) => return Err(Failure::Corrupt(format!("its zip entries: {e}"))),
+    }
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
-        let at = f.header_start();
-        let end = starts
-            .get(starts.partition_point(|&s| s <= at))
-            .copied()
-            .unwrap_or(file_len);
-        let limit = inflation_limit(f.compressed_size().min(end.saturating_sub(at)));
+        let limit = inflation_limit(f.compressed_size());
         if f.size() <= limit {
             continue;
         }

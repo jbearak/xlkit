@@ -113,6 +113,14 @@ const BUILTIN: [(u32, &str); 28] = [
 
 /// The children of an element, as (local name, raw text).
 fn children(xml: &[u8], from: usize, to: usize) -> Vec<(String, String)> {
+    children_at(xml, from, to)
+        .into_iter()
+        .map(|(name, at, end)| (name, String::from_utf8_lossy(&xml[at..end]).into_owned()))
+        .collect()
+}
+
+/// The children of an element, as (local name, start, end).
+fn children_at(xml: &[u8], from: usize, to: usize) -> Vec<(String, usize, usize)> {
     let ign = Ignorable::new(xml, from, to);
     let mut out = Vec::new();
     let mut pos = from;
@@ -177,7 +185,7 @@ fn children(xml: &[u8], from: usize, to: usize) -> Vec<(String, String)> {
             }
         };
         let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-        out.push((local, String::from_utf8_lossy(&xml[at..end]).into_owned()));
+        out.push((local, at, end));
         pos = end;
     }
     out
@@ -192,12 +200,10 @@ fn prefix_of(qname: &str) -> String {
 
 /// The direct child of the stylesheet with this local name.
 fn section(xml: &[u8], root_inner: (usize, usize), local: &str) -> Option<Section> {
-    let kids = children(xml, root_inner.0, root_inner.1);
-    // Offsets: find each child again to know where it is.
-    let mut pos = root_inner.0;
-    for (name, raw) in kids {
-        let at = pos + find_bytes(&xml[pos..root_inner.1], raw.as_bytes())?;
-        pos = at + raw.len();
+    // Each child where the scan found it: searching again for its text
+    // could land on a copy of it inside a comment.
+    for (name, at, end) in children_at(xml, root_inner.0, root_inner.1) {
+        let raw = &xml[at..end];
         if name != local {
             continue;
         }
@@ -210,7 +216,7 @@ fn section(xml: &[u8], root_inner: (usize, usize), local: &str) -> Option<Sectio
         let inner_end = if self_closing {
             te + 1
         } else {
-            at + raw.rfind("</").unwrap_or(raw.len())
+            at + memchr::memmem::rfind(raw, b"</").unwrap_or(raw.len())
         };
         let items = if self_closing {
             Vec::new()
@@ -751,6 +757,23 @@ mod tests {
         assert!(out.contains("<font><sz val=\"11\"/><name val=\"Calibri\"/><scheme val=\"minor\"/><b/></font></fonts>"));
         assert!(out.contains("<xf numFmtId=\"165\" fontId=\"0\" fillId=\"1\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"));
         assert!(out.contains("<cellXfs count=\"5\">"));
+    }
+
+    #[test]
+    fn a_commented_copy_of_a_list_is_not_edited() {
+        // A font appended inside the comment would leave the new format
+        // pointing past the live fonts.
+        let fonts = &XML[XML.find("<fonts").unwrap()..XML.find("<fills").unwrap()];
+        let xml = XML.replacen(fonts, &format!("<!--{fonts}-->{fonts}"), 1);
+        let mut s = Styles::parse(xml.into_bytes()).unwrap();
+        let bold = Overlay {
+            bold: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(s.derive(0, &bold), 3);
+        let out = String::from_utf8(s.finish().unwrap()).unwrap();
+        assert!(out.contains(&format!("<!--{fonts}-->")));
+        assert!(out.contains("<b/></font></fonts><fills"));
     }
 
     #[test]

@@ -25,12 +25,38 @@ from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils.datetime import CALENDAR_MAC_1904
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTDATA = os.path.join(ROOT, "inst", "extdata")
 FIXTURES = os.path.join(ROOT, "tests", "testthat", "fixtures")
 FIXED = dt.datetime(2024, 1, 1, 0, 0, 0)
+
+
+def list_again(path, part, names):
+    """List `part` again in the central directory of the zip at `path`,
+    under each of `names`: entries that share one part's bytes."""
+    data = bytearray(open(path, "rb").read())
+    eocd = data.rfind(b"PK\x05\x06")
+    _, _, _, n, _, size, offset, _ = struct.unpack("<IHHHHIIH", data[eocd:eocd + 22])
+    directory = bytes(data[offset:offset + size])
+    i, entry = 0, None
+    while i < len(directory):
+        name_len, extra_len, comment_len = struct.unpack("<HHH", directory[i + 28:i + 34])
+        if directory[i + 46:i + 46 + name_len] == part.encode():
+            entry = directory[i:i + 46]
+        i += 46 + name_len + extra_len + comment_len
+    assert entry is not None
+    added = bytearray()
+    for name in names:
+        head = bytearray(entry)
+        struct.pack_into("<HHH", head, 28, len(name.encode()), 0, 0)
+        added += head + name.encode()
+    count = n + len(names)
+    out = data[:offset] + directory + added
+    out += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, count, count, size + len(added), offset, 0)
+    open(path, "wb").write(out)
 
 
 def save(wb, path, change=None, add=()):
@@ -946,6 +972,43 @@ def hostile():
         return data
 
     save(wb, os.path.join(FIXTURES, "same-name.xlsx"), same_name)
+
+    # An array formula and a merged range whose refs are in lower case, as
+    # openpyxl reads them, and a merged range whose ref cannot be read.
+    def ranges_book():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        ws["B1"], ws["B2"] = 105, 98
+        ws["A1"] = ArrayFormula(ref="A1:A2", text="=B1:B2*2")
+        ws["C1"] = "Births"
+        ws.merge_cells("C1:D1")
+        return wb
+
+    def lower_ranges(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'ref="A1:A2"' in data and b'ref="C1:D1"' in data
+            data = data.replace(b'ref="A1:A2"', b'ref="a1:a2"').replace(b'ref="C1:D1"', b'ref="c1:d1"')
+        return data
+
+    save(ranges_book(), os.path.join(FIXTURES, "lower-ranges.xlsx"), lower_ranges)
+
+    def unreadable_merge(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'ref="C1:D1"' in data
+            data = data.replace(b'ref="C1:D1"', b'ref="C1:D"')
+        return data
+
+    save(ranges_book(), os.path.join(FIXTURES, "unreadable-merge.xlsx"), unreadable_merge)
+
+    # Three more names for the bytes of the styles part. An edit copied
+    # each, and the checks unzipped each: one part listed thousands of
+    # times took minutes or filled the disk.
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 105
+    path = os.path.join(FIXTURES, "overlapping-entries.xlsx")
+    save(wb, path)
+    list_again(path, "xl/styles.xml", ["xl/a/styles.xml", "xl/b/styles.xml", "docProps/copy.xml"])
 
 
 def scoped_names():

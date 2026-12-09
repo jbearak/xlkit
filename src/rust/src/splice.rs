@@ -36,6 +36,8 @@ pub enum Refusal {
     ForeignNamespace,
     MissingReference,
     InvalidReference,
+    InvalidRange,
+    TooDeep,
 }
 
 impl Refusal {
@@ -46,6 +48,8 @@ impl Refusal {
             Refusal::ForeignNamespace => "foreign-worksheet-namespace",
             Refusal::MissingReference => "missing-cell-reference",
             Refusal::InvalidReference => "invalid-cell-reference",
+            Refusal::InvalidRange => "invalid-range-reference",
+            Refusal::TooDeep => "elements-nested-too-deeply",
         }
     }
 }
@@ -312,15 +316,15 @@ impl EndTag<'_> {
                 pos = e;
                 continue;
             }
-            let after = at + self.finder.needle().len();
-            if after < to && xml[after] == b'>' {
-                return Some((at, after + 1));
-            }
-            let mut gt = after;
-            while gt < to && xml[gt] != b'>' {
+            // Only whitespace may come before the `>`. Looking for the
+            // next `>` wherever it is and then checking what came before
+            // it would walk the same bytes again for each `</name` short
+            // of a `>`.
+            let mut gt = at + self.finder.needle().len();
+            while gt < to && is_ws(xml[gt]) {
                 gt += 1;
             }
-            if gt < to && after < gt && xml[after..gt].iter().all(|&c| is_ws(c)) {
+            if gt < to && xml[gt] == b'>' {
                 return Some((at, gt + 1));
             }
             pos = at + 1;
@@ -420,8 +424,19 @@ pub(crate) fn attr_span(
     tag_end: usize,
     attr: &[u8],
 ) -> Option<(usize, usize)> {
+    attr_scan(xml, tag_start, tag_end, attr).ok().flatten()
+}
+
+/// As `attr_span`, but `Err` when the tag names the attribute without a
+/// quoted value it can be read from (or its quotes do not close).
+fn attr_scan(
+    xml: &[u8],
+    tag_start: usize,
+    tag_end: usize,
+    attr: &[u8],
+) -> Result<Option<(usize, usize)>, ()> {
     if xml.get(tag_start) != Some(&b'<') {
-        return None;
+        return Ok(None);
     }
     let mut i = tag_start
         + if xml.get(tag_start + 1) == Some(&b'/') {
@@ -437,7 +452,7 @@ pub(crate) fn attr_span(
             i += 1;
         }
         if i >= tag_end || xml[i] == b'/' || xml[i] == b'>' {
-            return None;
+            return Ok(None);
         }
         let name_start = i;
         while i < tag_end && !(is_ws(xml[i]) || matches!(xml[i], b'=' | b'/' | b'>')) {
@@ -447,7 +462,11 @@ pub(crate) fn attr_span(
         while i < tag_end && is_ws(xml[i]) {
             i += 1;
         }
+        let named = &xml[name_start..name_end] == attr;
         if xml.get(i) != Some(&b'=') {
+            if named {
+                return Err(());
+            }
             if i == name_start {
                 i += 1;
             }
@@ -459,6 +478,9 @@ pub(crate) fn attr_span(
         }
         let quote = xml.get(i).copied();
         if quote != Some(b'"') && quote != Some(b'\'') {
+            if named {
+                return Err(());
+            }
             while i < tag_end && !is_ws(xml[i]) {
                 i += 1;
             }
@@ -471,14 +493,14 @@ pub(crate) fn attr_span(
             i += 1;
         }
         if i >= tag_end {
-            return None;
+            return Err(());
         }
-        if &xml[name_start..name_end] == attr {
-            return Some((value_start, i));
+        if named {
+            return Ok(Some((value_start, i)));
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 /// An attribute's decoded value.
@@ -947,6 +969,10 @@ pub struct Structure {
     missing_refusal: Option<Candidate>,
 }
 
+/// The most elements `structure()` follows open at once. A worksheet
+/// Excel writes nests a handful deep.
+const MOST_DEPTH: usize = 256;
+
 /// Find the worksheet's direct `sheetData` and `dimension`, resolving
 /// namespaces with a stack of open elements (Table Viewer's
 /// `scan_worksheet_structure`).
@@ -1101,6 +1127,12 @@ pub fn structure(xml: &[u8]) -> Structure {
             }
         }
         if !is_self_closing(xml, start, tag_end) {
+            // Each open element keeps a frame, so millions nested in a
+            // small file would take gigabytes.
+            if stack.len() >= MOST_DEPTH {
+                consider(&mut out, 0, start, 0, Refusal::TooDeep);
+                break;
+            }
             for (p, ns) in &decl.bindings {
                 scopes
                     .entry(p.clone())
@@ -1336,12 +1368,37 @@ pub fn tag_text(xml: &[u8], s: &Span) -> String {
 // ---------------------------------------------------------------------
 // Ranges the sheet declares
 
+/// A range a worksheet declares (`ref` of a merge or formula), read as
+/// spreadsheet programs read it: in either case, corners in either order.
+/// A `ref` that cannot be read is refused rather than passed over, since
+/// the range it names would then go unprotected.
+fn declared_range(r: &str) -> Result<[u32; 4], SpliceError> {
+    let r = parse_range(&r.trim().to_ascii_uppercase())
+        .ok_or(SpliceError::Refused(Refusal::InvalidRange))?;
+    Ok([
+        r[0].min(r[2]),
+        r[1].min(r[3]),
+        r[0].max(r[2]),
+        r[1].max(r[3]),
+    ])
+}
+
+/// The range in the `ref` of the tag at `[s, e]`: None when it has no
+/// `ref`, refused when it names one whose value cannot be read.
+fn ref_range(xml: &[u8], s: usize, e: usize) -> Result<Option<[u32; 4]>, SpliceError> {
+    match attr_scan(xml, s, e + 1, b"ref") {
+        Ok(None) => Ok(None),
+        Ok(Some((a, b))) => declared_range(&decode_xml(&text(xml, a, b))).map(Some),
+        Err(()) => Err(SpliceError::Refused(Refusal::InvalidRange)),
+    }
+}
+
 /// The merged ranges of the first `<mergeCells>`, 0-based, as Table
 /// Viewer's reader finds them.
-pub fn merges(xml: &[u8]) -> Vec<[u32; 4]> {
+pub fn merges(xml: &[u8]) -> Result<Vec<[u32; 4]>, SpliceError> {
     let mut out = Vec::new();
     let Some((_, mc)) = first_by_local(xml, b"mergeCells", 0, xml.len()) else {
-        return out;
+        return Ok(out);
     };
     let ign = Ignorable::new(xml, mc.inner_start, mc.inner_end);
     let mut pos = mc.inner_start;
@@ -1349,23 +1406,26 @@ pub fn merges(xml: &[u8]) -> Vec<[u32; 4]> {
         let Some(e) = find_tag_end(xml, s, mc.inner_end) else {
             break;
         };
-        if let Some(r) = get_attr(xml, s, e + 1, "ref").and_then(|r| parse_range(&r)) {
-            if r[0] <= r[2] && r[1] <= r[3] {
-                out.push(r);
-            }
+        if let Some(r) = ref_range(xml, s, e)? {
+            out.push(r);
         }
         pos = e + 1;
     }
-    out
+    Ok(out)
 }
 
-/// Shared formulas, array formulas and data tables: (kind, range).
-pub fn grouped(xml: &[u8]) -> Vec<(&'static str, [u32; 4])> {
+/// Shared formulas, array formulas and data tables in `[from, to)` (the
+/// sheet data): (kind, range).
+pub fn grouped(
+    xml: &[u8],
+    from: usize,
+    to: usize,
+) -> Result<Vec<(&'static str, [u32; 4])>, SpliceError> {
     let mut out = Vec::new();
-    let ign = Ignorable::new(xml, 0, xml.len());
-    let mut pos = 0;
-    while let Some((s, _)) = next_by_local(xml, pos, xml.len(), &ign, b"f") {
-        let Some(e) = find_tag_end(xml, s, xml.len()) else {
+    let ign = Ignorable::new(xml, from, to);
+    let mut pos = from;
+    while let Some((s, _)) = next_by_local(xml, pos, to, &ign, b"f") {
+        let Some(e) = find_tag_end(xml, s, to) else {
             break;
         };
         let kind = match get_attr(xml, s, e + 1, "t").as_deref() {
@@ -1374,15 +1434,14 @@ pub fn grouped(xml: &[u8]) -> Vec<(&'static str, [u32; 4])> {
             Some("dataTable") => Some("dataTable"),
             _ => None,
         };
-        if let (Some(k), Some(r)) = (
-            kind,
-            get_attr(xml, s, e + 1, "ref").and_then(|r| parse_range(&r)),
-        ) {
-            out.push((k, r));
+        if let Some(k) = kind {
+            if let Some(r) = ref_range(xml, s, e)? {
+                out.push((k, r));
+            }
         }
         pos = e + 1;
     }
-    out
+    Ok(out)
 }
 
 /// Column styles from `<cols>`: (first col, last col, style), 0-based.
@@ -1557,7 +1616,16 @@ pub fn apply_edits(
             m
         });
     let rows = scan_rows(xml, &st, &|r| by_row.contains_key(&r))?;
-    let groups = grouped(xml);
+    // Only groups that reach the written cells' bounding box, so writing
+    // many cells does not check each against every group in the sheet.
+    let bounds = last.keys().fold([u32::MAX, u32::MAX, 0, 0], |b, &(r, c)| {
+        [b[0].min(r), b[1].min(c), b[2].max(r), b[3].max(c)]
+    });
+    let sd = st.sheet_data.ok_or(SpliceError::NoSheetData)?;
+    let groups: Vec<_> = grouped(xml, sd.inner_start, sd.inner_end)?
+        .into_iter()
+        .filter(|(_, g)| overlaps(*g, bounds))
+        .collect();
     for (&(r, c), &i) in last.iter() {
         if let Some(&(kind, g)) = groups.iter().find(|(_, g)| contains(*g, r, c)) {
             // A follower of a shared formula may become a formula of its
@@ -1575,7 +1643,7 @@ pub fn apply_edits(
             }
         }
     }
-    let merged = merges(xml);
+    let merged = merges(xml)?;
     for (&(r, c), &i) in last.iter() {
         if is_empty(&edits[i].value) {
             continue;
@@ -1946,20 +2014,54 @@ pub fn add_merges(xml: &[u8], add: &[[u32; 4]]) -> Result<Vec<u8>, SpliceError> 
     if add.is_empty() {
         return Ok(xml.to_vec());
     }
-    let have = merges(xml);
+    let have = merges(xml)?;
     for a in add {
         if let Some(h) = have.iter().find(|h| overlaps(**h, *a)) {
             return Err(SpliceError::MergeOverlap(*a, *h));
         }
     }
     let st = structure(xml);
-    let p = prefix_of(&st.sheet_data_name);
+    let kids = children(xml);
+    let have_mc = kids
+        .iter()
+        .find(|(n, _)| n == "mergeCells")
+        .map(|(_, s)| *s);
+    // New `<mergeCell>`s take the prefix of the `<mergeCells>` they go in;
+    // a new `<mergeCells>` takes that of `<sheetData>`, with the namespace
+    // declarations `<sheetData>` makes for itself, which are not in scope
+    // beside it.
+    let (p, decls) = match &have_mc {
+        Some(mc) => (
+            prefix_of(
+                open_tag(xml, mc).as_bytes()[1..]
+                    .split(|&c| is_ws(c) || c == b'/' || c == b'>')
+                    .next()
+                    .unwrap_or_default(),
+            ),
+            String::new(),
+        ),
+        None => {
+            let sd_tag = st
+                .sheet_data
+                .map(|sd| text(xml, sd.start, sd.inner_start))
+                .unwrap_or_default();
+            let d = declarations(&sd_tag);
+            let mut t: String = d
+                .default
+                .iter()
+                .map(|v| format!(" xmlns=\"{}\"", encode_attr(v)))
+                .collect();
+            for (k, v) in &d.bindings {
+                t.push_str(&format!(" xmlns:{k}=\"{}\"", encode_attr(v)));
+            }
+            (prefix_of(&st.sheet_data_name), t)
+        }
+    };
     let new: String = add
         .iter()
         .map(|r| format!("<{p}mergeCell ref=\"{}\"/>", range_ref(*r)))
         .collect();
-    let kids = children(xml);
-    if let Some((_, mc)) = kids.iter().find(|(n, _)| n == "mergeCells") {
+    if let Some(mc) = &have_mc {
         let tag = open_tag(xml, mc);
         let mut splices = Vec::new();
         let count = (have.len() + add.len()).to_string();
@@ -1998,7 +2100,7 @@ pub fn add_merges(xml: &[u8], add: &[[u32; 4]]) -> Result<Vec<u8>, SpliceError> 
             start: at,
             end: at,
             text: format!(
-                "<{p}mergeCells count=\"{}\">{new}</{p}mergeCells>",
+                "<{p}mergeCells{decls} count=\"{}\">{new}</{p}mergeCells>",
                 add.len()
             ),
         }],
@@ -2056,6 +2158,39 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         let tagged = format!("{xml}<x:c/>");
         assert!(needs_body_scan(tagged.as_bytes(), 0, tagged.len()));
+    }
+
+    #[test]
+    fn end_tags_short_of_a_close_are_scanned_once() {
+        // Looking for the next `>` after each `</row` made this quadratic.
+        let xml = format!("<row r=\"1\">{}</row \n>", "</row".repeat(200_000));
+        let ign = Ignorable::new(xml.as_bytes(), 0, xml.len());
+        let started = std::time::Instant::now();
+        let found = EndTag::new(b"row").find(xml.as_bytes(), 0, &ign, xml.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(found, Some((xml.len() - 8, xml.len())));
+        assert_eq!(EndTag::new(b"row").find(b"</rowx>", 0, &ign, 7), None);
+    }
+
+    #[test]
+    fn elements_nested_too_deeply_are_refused() {
+        let deep = |n: usize| {
+            format!(
+                "<worksheet>{}{}<sheetData/></worksheet>",
+                "<x>".repeat(n),
+                "</x>".repeat(n)
+            )
+        };
+        let edit = [Edit {
+            row: 0,
+            col: 0,
+            value: Value::Number(1.0),
+        }];
+        assert!(apply_edits(deep(200).as_bytes(), &edit, &mut KeepStyle).is_ok());
+        assert_eq!(
+            apply_edits(deep(300).as_bytes(), &edit, &mut KeepStyle).err(),
+            Some(SpliceError::Refused(Refusal::TooDeep))
+        );
     }
 
     #[test]
@@ -2200,6 +2335,51 @@ mod tests {
     }
 
     #[test]
+    fn lowercase_or_reversed_ranges_are_still_protected() {
+        let e = |r, c| {
+            vec![Edit {
+                row: r,
+                col: c,
+                value: Value::Number(1.0),
+            }]
+        };
+        let xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"a1:a2\">B1:B2</f><v>1</v></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"d2:c1\"/></mergeCells></worksheet>";
+        assert_eq!(
+            apply_edits(xml.as_bytes(), &e(0, 0), &mut KeepStyle).err(),
+            Some(SpliceError::Grouped(0, 0, "array", [0, 0, 1, 0]))
+        );
+        assert_eq!(
+            apply_edits(xml.as_bytes(), &e(0, 3), &mut KeepStyle).err(),
+            Some(SpliceError::Merged(0, 3, [0, 2, 1, 3]))
+        );
+        // A range that cannot be read is refused, not passed over.
+        for bad in [
+            "<f t=\"array\" ref=\"A1:\">B1</f>",
+            "<f t=\"shared\" si=\"0\" ref=\"A0\">B1</f>",
+            "<f t=\"array\" ref=A1:A2>B1</f>",
+            "<f t=\"array\" ref>B1</f>",
+        ] {
+            let xml = format!("<worksheet><sheetData><row r=\"1\"><c r=\"A1\">{bad}<v>1</v></c></row></sheetData></worksheet>");
+            assert_eq!(
+                apply_edits(xml.as_bytes(), &e(4, 4), &mut KeepStyle).err(),
+                Some(SpliceError::Refused(Refusal::InvalidRange))
+            );
+        }
+        // `ref =` inside another attribute's value is not a `ref`.
+        let xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"0\" x:note=\"a ref = b\"/><v>1</v></c></row></sheetData></worksheet>";
+        assert!(apply_edits(xml.as_bytes(), &e(4, 4), &mut KeepStyle).is_ok());
+        let xml = "<worksheet><sheetData/><mergeCells count=\"1\"><mergeCell ref=\"A1:B\"/></mergeCells></worksheet>";
+        assert_eq!(
+            apply_edits(xml.as_bytes(), &e(4, 4), &mut KeepStyle).err(),
+            Some(SpliceError::Refused(Refusal::InvalidRange))
+        );
+        assert_eq!(
+            add_merges(xml.as_bytes(), &[[4, 4, 4, 5]]).err(),
+            Some(SpliceError::Refused(Refusal::InvalidRange))
+        );
+    }
+
+    #[test]
     fn replacing_sheet_data_clears_merges() {
         let xml = "<worksheet><dimension ref=\"A1:D9\"/><sheetData><row r=\"1\"><c r=\"A1\"><f>1</f></c></row></sheetData><mergeCells count=\"1\"><mergeCell ref=\"C1:D2\"/></mergeCells><pageMargins/></worksheet>";
         let out = replace_sheet_data(
@@ -2244,6 +2424,21 @@ mod tests {
             add_merges(xml.as_bytes(), &[[0, 1, 0, 2]]),
             Err(SpliceError::MergeOverlap(..))
         ));
+    }
+
+    #[test]
+    fn new_merges_carry_the_prefix_sheet_data_declares() {
+        // A prefix `sheetData` declares for itself is not bound beside it.
+        let ns = SPREADSHEETML_NS;
+        let xml = format!(
+            "<worksheet xmlns=\"{ns}\"><s:sheetData xmlns:s=\"{ns}\"/><pageMargins/></worksheet>"
+        );
+        let out = String::from_utf8(add_merges(xml.as_bytes(), &[[0, 0, 0, 1]]).unwrap()).unwrap();
+        assert!(out.contains(&format!("<s:mergeCells xmlns:s=\"{ns}\" count=\"1\"><s:mergeCell ref=\"A1:B1\"/></s:mergeCells><pageMargins/>")));
+        // An existing `mergeCells` gives its own prefix to the new ones.
+        let xml = format!("<worksheet xmlns=\"{ns}\"><s:sheetData xmlns:s=\"{ns}\"/><mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>");
+        let out = String::from_utf8(add_merges(xml.as_bytes(), &[[2, 0, 2, 1]]).unwrap()).unwrap();
+        assert!(out.contains("<mergeCells count=\"2\"><mergeCell ref=\"A1:B1\"/><mergeCell ref=\"A3:B3\"/></mergeCells>"));
     }
 
     #[test]

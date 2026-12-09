@@ -149,10 +149,9 @@ fn cells(r: &str) -> Option<[i32; 4]> {
 /// for one of the whole workbook. calamine drops the position.
 pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
-    crate::read::check_inflation(&mut zip, file_len)?;
+    crate::read::check_inflation(&mut zip)?;
     let Some(xml) = part(&mut zip, "xl/workbook.xml") else {
         return Ok(Vec::new());
     };
@@ -454,10 +453,9 @@ fn strict_rels<R: Read + Seek>(
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
-    crate::read::check_inflation(&mut zip, file_len)?;
+    crate::read::check_inflation(&mut zip)?;
     let workbook = "xl/workbook.xml";
     if zip.index_for_name(workbook).is_none() {
         return Ok(Vec::new());

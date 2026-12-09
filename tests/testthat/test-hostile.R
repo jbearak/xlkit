@@ -289,3 +289,33 @@ test_that("an added sheet's part does not differ from another only in case", {
   expect_true("xl/worksheets/sheet2.xml" %in% names(zip_parts(path)))
 })
 
+
+test_that("an array formula or merged range written in lower case still guards its cells", {
+  path <- temp_copy(fixture("lower-ranges.xlsx"))
+  before <- zip_parts(path)
+  expect_error(write_cells(path, "Births", A2 = 5), "part of an array formula over A1:A2")
+  expect_error(write_cells(path, "Births", D1 = 42), "inside the merged range C1:D1")
+  # A2 shows the array's second result, though the sheet stores no cell
+  # there: a merge may keep it as its top-left cell, but not hide it.
+  expect_error(write_cells(path, "Births", merge = "A1:A2"), "would hide the value in A2")
+  expect_identical(zip_parts(path), before)
+  write_cells(path, "Births", merge = "A2:A3")
+  expect_true(grepl('ref="A2:A3"', part_text(zip_parts(path), "xl/worksheets/sheet1.xml")))
+})
+
+test_that("a merged range whose ref cannot be read stops the edit", {
+  path <- temp_copy(fixture("unreadable-merge.xlsx"))
+  before <- zip_parts(path)
+  expect_error(write_cells(path, "Births", F9 = 5), "range \\(ref\\) of a merged range or formula cannot be read")
+  expect_identical(zip_parts(path), before)
+})
+
+test_that("zip entries that share their bytes are refused before reading or copying", {
+  msg <- "its zip entries overlap"
+  expect_error(read_xlsx(fixture("overlapping-entries.xlsx")), msg)
+  expect_error(xlsx_sheets(fixture("overlapping-entries.xlsx")), msg)
+  path <- temp_copy(fixture("overlapping-entries.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, 1, A2 = 98), msg)
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
