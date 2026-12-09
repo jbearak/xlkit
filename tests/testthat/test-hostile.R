@@ -367,6 +367,11 @@ test_that("more elements of a kind than a part its size could need are refused",
   before <- readBin(path, "raw", file.size(path))
   expect_error(write_cells(path, "Births", C4 = 1), "fonts")
   expect_identical(readBin(path, "raw", file.size(path)), before)
+  # A styles part under another name is counted too.
+  path <- temp_copy(fixture("renamed-styles.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", C4 = 1), "xl/look.xml has [0-9]+ tags")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
 })
 
 test_that("an edit refuses a sheet whose rows lack a reference", {

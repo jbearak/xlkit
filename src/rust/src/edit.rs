@@ -238,6 +238,14 @@ impl Package {
                 "its part {name} is encoded as {enc}, and xlkit edits only parts in UTF-8"
             )));
         }
+        // A declaration in an encoding that is not ASCII-compatible (EBCDIC,
+        // say) is not seen above; its bytes are not UTF-8 text starting
+        // with `<`, which the byte scanner needs.
+        if !utf8_xml(&out) {
+            return Err(Failure::Corrupt(format!(
+                "its part {name} is not XML in UTF-8, and xlkit edits only parts in UTF-8"
+            )));
+        }
         Ok(Some(out))
     }
 }
@@ -286,6 +294,29 @@ fn foreign_encoding(xml: &[u8]) -> Option<String> {
     let utf8 = enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8");
     (!utf8).then_some(enc)
 }
+
+/// Whether `xml` is UTF-8 whose first character, after an optional byte
+/// order mark and white space, is `<` (or that is empty).
+fn utf8_xml(xml: &[u8]) -> bool {
+    if std::str::from_utf8(xml).is_err() {
+        return false;
+    }
+    let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
+    match xml
+        .iter()
+        .find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        None => true,
+        Some(&c) => c == b'<',
+    }
+}
+
+/// The most tags a styles part may hold for an edit. The editor copies
+/// each font, fill, border and cell format it finds, tens of bytes apiece
+/// beyond the part itself, so a part of millions of tiny elements would
+/// take gigabytes. Excel caps a workbook at 64,000 cell formats, a small
+/// part of this.
+const STYLE_TAGS: usize = 1 << 22;
 
 /// The `_rels` part of a part.
 fn rels_name(part: &str) -> String {
@@ -1113,7 +1144,20 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         .find(|r| r.typ.ends_with("/styles"))
         .map(|r| r.target.clone());
     let styles = match &styles_part {
-        Some(p) => pkg.read(p)?.and_then(Styles::parse),
+        Some(p) => match pkg.read(p)? {
+            Some(xml) => {
+                // Counted on the part the relationship names, whatever it
+                // is called.
+                let tags = memchr::memchr_iter(b'<', &xml).count();
+                if tags > STYLE_TAGS {
+                    return Err(Failure::Corrupt(format!(
+                        "its styles part {p} has {tags} tags, more than the {STYLE_TAGS} xlkit edits"
+                    )));
+                }
+                Styles::parse(xml)
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -1858,6 +1902,17 @@ fn write_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_must_be_utf8_text_starting_with_a_tag() {
+        assert!(utf8_xml(b""));
+        assert!(utf8_xml(b"<a/>"));
+        assert!(utf8_xml(b"\xEF\xBB\xBF\r\n <a>caf\xC3\xA9</a>"));
+        // "<?xml" in EBCDIC (CP037).
+        assert!(!utf8_xml(b"\x4C\x6F\xA7\x94\x93"));
+        // Latin-1 text with no declaration.
+        assert!(!utf8_xml(b"<a>caf\xE9</a>"));
+    }
 
     #[test]
     fn only_utf8_parts_are_edited() {

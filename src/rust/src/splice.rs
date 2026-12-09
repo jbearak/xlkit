@@ -991,6 +991,9 @@ pub fn structure(xml: &[u8]) -> Structure {
     let mut pos = 0;
     let mut saw_root = false;
     let mut saw_sheet_data = false;
+    // Where sheetData's prefix ends, found once: its name can be long, and
+    // every element inside it is checked against the prefix.
+    let mut sd_colon: Option<usize> = None;
     let mut ws_ns: Rc<str> = Rc::from(SPREADSHEETML_NS);
     let mut out = Structure {
         sheet_data: None,
@@ -1107,6 +1110,7 @@ pub fn structure(xml: &[u8]) -> Structure {
                 consider(&mut out, 1, start, 1, Refusal::ForeignNamespace);
             }
             out.sheet_data_name = qname.as_bytes().to_vec();
+            sd_colon = out.sheet_data_name.iter().position(|&c| c == b':');
             let sd = first_by_local(xml, b"sheetData", start, xml.len()).map(|(_, s)| s);
             out.sheet_data = sd;
             let Some(sd) = sd else { break };
@@ -1132,7 +1136,7 @@ pub fn structure(xml: &[u8]) -> Structure {
             // so a row or cell that binds that prefix to another namespace
             // would put them outside SpreadsheetML.
             let sd_name = &out.sheet_data_name;
-            let rebound = match sd_name.iter().position(|&c| c == b':') {
+            let rebound = match sd_colon {
                 None => {
                     decl.unreadable_default || decl.default.as_deref().is_some_and(|d| d != &*ws_ns)
                 }

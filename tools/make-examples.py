@@ -1280,6 +1280,27 @@ def element_counts():
 
     save(births_sheet(), os.path.join(FIXTURES, "many-merges.xlsx"), merges)
 
+    # The relationship names a styles part not called styles.xml, which
+    # holds millions of tiny elements in its fonts: the edit counts the
+    # part it reads, whatever its name.
+    looks = {}
+
+    def renamed_styles(name, data):
+        if name == "xl/styles.xml":
+            assert b"</fonts>" in data
+            looks["xl/look.xml"] = data.replace(b"</fonts>", b"<a/>" * ((1 << 22) + 1000) + b"</fonts>", 1)
+        elif name == "xl/_rels/workbook.xml.rels":
+            assert b'Target="styles.xml"' in data
+            data = data.replace(b'Target="styles.xml"', b'Target="look.xml"', 1)
+        return data
+
+    wb = births_sheet()
+    buf = io.BytesIO()
+    wb.save(buf)
+    renamed_styles("xl/styles.xml", zipfile.ZipFile(buf).read("xl/styles.xml"))
+    save(births_sheet(), os.path.join(FIXTURES, "renamed-styles.xlsx"), renamed_styles,
+         [("xl/look.xml", looks["xl/look.xml"])])
+
     # The second row has no r, so it is row 2 only because it follows row 1.
     save(births_sheet(), os.path.join(FIXTURES, "row-without-ref.xlsx"),
          sheet_data(b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>year</t></is></c></row>'
