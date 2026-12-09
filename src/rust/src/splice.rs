@@ -424,8 +424,19 @@ pub(crate) fn attr_span(
     tag_end: usize,
     attr: &[u8],
 ) -> Option<(usize, usize)> {
+    attr_scan(xml, tag_start, tag_end, attr).ok().flatten()
+}
+
+/// As `attr_span`, but `Err` when the tag names the attribute without a
+/// quoted value it can be read from (or its quotes do not close).
+fn attr_scan(
+    xml: &[u8],
+    tag_start: usize,
+    tag_end: usize,
+    attr: &[u8],
+) -> Result<Option<(usize, usize)>, ()> {
     if xml.get(tag_start) != Some(&b'<') {
-        return None;
+        return Ok(None);
     }
     let mut i = tag_start
         + if xml.get(tag_start + 1) == Some(&b'/') {
@@ -441,7 +452,7 @@ pub(crate) fn attr_span(
             i += 1;
         }
         if i >= tag_end || xml[i] == b'/' || xml[i] == b'>' {
-            return None;
+            return Ok(None);
         }
         let name_start = i;
         while i < tag_end && !(is_ws(xml[i]) || matches!(xml[i], b'=' | b'/' | b'>')) {
@@ -451,7 +462,11 @@ pub(crate) fn attr_span(
         while i < tag_end && is_ws(xml[i]) {
             i += 1;
         }
+        let named = &xml[name_start..name_end] == attr;
         if xml.get(i) != Some(&b'=') {
+            if named {
+                return Err(());
+            }
             if i == name_start {
                 i += 1;
             }
@@ -463,6 +478,9 @@ pub(crate) fn attr_span(
         }
         let quote = xml.get(i).copied();
         if quote != Some(b'"') && quote != Some(b'\'') {
+            if named {
+                return Err(());
+            }
             while i < tag_end && !is_ws(xml[i]) {
                 i += 1;
             }
@@ -475,14 +493,14 @@ pub(crate) fn attr_span(
             i += 1;
         }
         if i >= tag_end {
-            return None;
+            return Err(());
         }
-        if &xml[name_start..name_end] == attr {
-            return Some((value_start, i));
+        if named {
+            return Ok(Some((value_start, i)));
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 /// An attribute's decoded value.
@@ -1368,20 +1386,11 @@ fn declared_range(r: &str) -> Result<[u32; 4], SpliceError> {
 /// The range in the `ref` of the tag at `[s, e]`: None when it has no
 /// `ref`, refused when it names one whose value cannot be read.
 fn ref_range(xml: &[u8], s: usize, e: usize) -> Result<Option<[u32; 4]>, SpliceError> {
-    if let Some(r) = get_attr(xml, s, e + 1, "ref") {
-        return declared_range(&r).map(Some);
+    match attr_scan(xml, s, e + 1, b"ref") {
+        Ok(None) => Ok(None),
+        Ok(Some((a, b))) => declared_range(&decode_xml(&text(xml, a, b))).map(Some),
+        Err(()) => Err(SpliceError::Refused(Refusal::InvalidRange)),
     }
-    let tag = &xml[s..=e];
-    let named = memmem::find_iter(tag, b"ref").any(|i| {
-        let before = i.checked_sub(1).map(|j| tag[j]);
-        let rest = &tag[i + 3..];
-        let eq = rest.iter().position(|&c| !is_ws(c)).map(|j| rest[j]);
-        before.is_some_and(is_ws) && eq == Some(b'=')
-    });
-    if named {
-        return Err(SpliceError::Refused(Refusal::InvalidRange));
-    }
-    Ok(None)
 }
 
 /// The merged ranges of the first `<mergeCells>`, 0-based, as Table
@@ -2348,6 +2357,7 @@ mod tests {
             "<f t=\"array\" ref=\"A1:\">B1</f>",
             "<f t=\"shared\" si=\"0\" ref=\"A0\">B1</f>",
             "<f t=\"array\" ref=A1:A2>B1</f>",
+            "<f t=\"array\" ref>B1</f>",
         ] {
             let xml = format!("<worksheet><sheetData><row r=\"1\"><c r=\"A1\">{bad}<v>1</v></c></row></sheetData></worksheet>");
             assert_eq!(
@@ -2355,6 +2365,9 @@ mod tests {
                 Some(SpliceError::Refused(Refusal::InvalidRange))
             );
         }
+        // `ref =` inside another attribute's value is not a `ref`.
+        let xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"0\" x:note=\"a ref = b\"/><v>1</v></c></row></sheetData></worksheet>";
+        assert!(apply_edits(xml.as_bytes(), &e(4, 4), &mut KeepStyle).is_ok());
         let xml = "<worksheet><sheetData/><mergeCells count=\"1\"><mergeCell ref=\"A1:B\"/></mergeCells></worksheet>";
         assert_eq!(
             apply_edits(xml.as_bytes(), &e(4, 4), &mut KeepStyle).err(),

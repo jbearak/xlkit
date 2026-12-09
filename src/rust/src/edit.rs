@@ -1258,6 +1258,20 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         .filter(|m| m.len() == 4 && m.iter().all(|&x| x >= 0))
         .map(|m| [m[0] as u32, m[1] as u32, m[2] as u32, m[3] as u32])
         .collect();
+    // Array formulas and data tables, whose results fill cells the sheet
+    // need not store.
+    let arrays: Vec<[u32; 4]> = match (
+        merges.is_empty() || replace || is_new,
+        splice::structure(&sheet_xml).sheet_data,
+    ) {
+        (false, Some(sd)) => splice::grouped(&sheet_xml, sd.inner_start, sd.inner_end)
+            .map_err(splice_failure)?
+            .into_iter()
+            .filter(|(k, _)| *k != "shared")
+            .map(|(_, g)| g)
+            .collect(),
+        _ => Vec::new(),
+    };
     for m in &merges {
         let mut hidden: Vec<(u32, u32)> = edits
             .iter()
@@ -1276,6 +1290,23 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             for cell in splice::filled_cells(&sheet_xml, *m).map_err(splice_failure)? {
                 if cell != (m[0], m[1]) && !emptied.contains(&cell) {
                     hidden.push(cell);
+                }
+            }
+            // The first cell of an array's results under the merge, other
+            // than the merge's top-left, which stays shown.
+            for g in arrays.iter().filter(|g| overlaps(**g, *m)) {
+                let i = [
+                    g[0].max(m[0]),
+                    g[1].max(m[1]),
+                    g[2].min(m[2]),
+                    g[3].min(m[3]),
+                ];
+                if (i[0], i[1]) != (m[0], m[1]) {
+                    hidden.push((i[0], i[1]));
+                } else if i[3] > i[1] {
+                    hidden.push((i[0], i[1] + 1));
+                } else if i[2] > i[0] {
+                    hidden.push((i[0] + 1, i[1]));
                 }
             }
         }
