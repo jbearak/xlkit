@@ -1204,6 +1204,88 @@ def edit_encodings():
     save(wb, os.path.join(FIXTURES, "zero-style.xlsx"), zero)
 
 
+def element_counts():
+    """Small workbooks with cells past Excel's last row or column, or with
+    more of one kind of element than xlkit reads from a part their size,
+    and a sheet whose rows say which they are only by their order."""
+    many = (1 << 20) + 1000
+    sheet = "xl/worksheets/sheet1.xml"
+
+    def births_sheet():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        return wb
+
+    def sheet_data(body):
+        def change(name, data):
+            if name == sheet:
+                data = re.sub(rb"<sheetData>.*</sheetData>", body, data, flags=re.S)
+            return data
+        return change
+
+    # A cell without a reference goes after the one before it: here, one
+    # column past XFD.
+    save(births_sheet(), os.path.join(FIXTURES, "past-last-column.xlsx"),
+         sheet_data(b'<sheetData><row r="1"><c r="XFD1"><v>1</v></c><c><v>2</v></c></row></sheetData>'))
+    save(births_sheet(), os.path.join(FIXTURES, "past-last-row.xlsx"),
+         sheet_data(b'<sheetData><row r="1048577"><c r="A1048577"><v>1</v></c></row></sheetData>'))
+
+    def more(part, close, element):
+        def change(name, data):
+            if name == part:
+                assert close in data
+                data = data.replace(close, element * many + close, 1)
+            return data
+        return change
+
+    # openpyxl writes text inline, so the shared strings are added.
+    sst = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" '
+           b'uniqueCount="1"><si><t>births</t></si>' + b"<si/>" * many + b"</sst>")
+
+    def strings(name, data):
+        if name == "xl/_rels/workbook.xml.rels":
+            data = data.replace(b"</Relationships>", (
+                b'<Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'))
+        elif name == "[Content_Types].xml":
+            data = data.replace(b"</Types>", (
+                b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+                b'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'))
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-strings.xlsx"), strings,
+         [("xl/sharedStrings.xml", sst)])
+    save(births_sheet(), os.path.join(FIXTURES, "many-fonts.xlsx"),
+         more("xl/styles.xml", b"</fonts>", b"<font/>"))
+
+    def names(name, data):
+        if name == "xl/workbook.xml":
+            listed = b'<definedName name="Births">Births!$B$2</definedName>' * many
+            data = re.sub(rb"<definedNames\s*/>", b"", data)
+            assert b"</sheets>" in data and b"definedName" not in data
+            data = data.replace(b"</sheets>", b"</sheets><definedNames>" + listed + b"</definedNames>", 1)
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-names.xlsx"), names)
+
+    def merges(name, data):
+        if name == sheet:
+            cells = b'<mergeCells>' + b'<mergeCell ref="C1:D1"/>' * many + b"</mergeCells>"
+            data = data.replace(b"</sheetData>", b"</sheetData>" + cells, 1)
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-merges.xlsx"), merges)
+
+    # The second row has no r, so it is row 2 only because it follows row 1.
+    save(births_sheet(), os.path.join(FIXTURES, "row-without-ref.xlsx"),
+         sheet_data(b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>year</t></is></c></row>'
+                    b'<row/><row r="3"><c r="A3"><v>2022</v></c></row></sheetData>'))
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1223,6 +1305,7 @@ def main():
     scoped_names()
     edit_tables()
     edit_encodings()
+    element_counts()
 
 
 if __name__ == "__main__":

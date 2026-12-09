@@ -351,3 +351,27 @@ test_that("a rewritten cell keeps an explicit s=\"0\" over its column's format",
   write_cells(path, "Rates", B2 = 0.105)
   expect_match(part_text(zip_parts(path), "xl/worksheets/sheet1.xml"), '<c r="B2" s="0"')
 })
+
+test_that("a cell past Excel's last row or column is refused", {
+  expect_error(read_xlsx(fixture("past-last-column.xlsx")), "a cell past Excel's last row or column \\(row 1, column 16385\\)")
+  expect_error(read_xlsx(fixture("past-last-row.xlsx")), "a cell past Excel's last row or column \\(row 1048577, column 1\\)")
+})
+
+test_that("more elements of a kind than a part its size could need are refused", {
+  expect_error(xlsx_sheets(fixture("many-strings.xlsx")), "xl/sharedStrings.xml has 1049577 shared strings")
+  expect_error(read_xlsx(fixture("many-fonts.xlsx")), "xl/styles.xml has 1049577 fonts")
+  expect_error(xlsx_sheets(fixture("many-names.xlsx")), "xl/workbook.xml has 1049576 defined names")
+  expect_error(read_xlsx(fixture("many-merges.xlsx")), "sheet \"Births\" has 1049576 merged ranges")
+  # The edit reads the styles part whole as well.
+  path <- temp_copy(fixture("many-fonts.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", C4 = 1), "fonts")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("an edit refuses a sheet whose rows lack a reference", {
+  path <- temp_copy(fixture("row-without-ref.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", A2 = 2021), "a row has no reference \\(r\\)")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})

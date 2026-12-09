@@ -42,6 +42,9 @@ pub enum Refusal {
     /// the default namespace) the new cells are written with to another
     /// namespace, so a new `<c>` there would not be a SpreadsheetML cell.
     NamespaceRebound,
+    /// A `<row>` without a readable `r`: which row it is follows only from
+    /// the rows before it, and a new row could repeat its number.
+    MissingRowReference,
 }
 
 impl Refusal {
@@ -55,6 +58,7 @@ impl Refusal {
             Refusal::InvalidRange => "invalid-range-reference",
             Refusal::TooDeep => "elements-nested-too-deeply",
             Refusal::NamespaceRebound => "namespace-rebound-inside-sheet-data",
+            Refusal::MissingRowReference => "missing-row-reference",
         }
     }
 }
@@ -1222,6 +1226,16 @@ pub fn scan_rows(
             break;
         };
         let index = row_index(xml, start, tag_end);
+        if index.is_none() {
+            first = earlier(
+                first,
+                Candidate {
+                    start,
+                    rank: 2,
+                    code: Refusal::MissingRowReference,
+                },
+            );
+        }
         if is_self_closing(xml, start, tag_end) {
             if let Some(r) = index {
                 out.rows

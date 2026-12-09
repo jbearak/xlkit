@@ -195,6 +195,9 @@ impl Package {
         let mut zip =
             ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
         crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
+        // The styles part is read whole and each font, fill and border
+        // kept, so it is held to the reader's bounds.
+        crate::read::check_styles(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
