@@ -74,9 +74,14 @@ fn failure(e: XlsxError) -> Failure {
 }
 
 pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
-    check_shared_strings(path)?;
+    use std::io::{Seek, SeekFrom};
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-    Xlsx::new(BufReader::new(file)).map_err(failure)
+    let mut reader = BufReader::new(file);
+    check_shared_strings(&mut reader)?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Failure::Io(e.to_string()))?;
+    Xlsx::new(reader).map_err(failure)
 }
 
 /// Refuse a shared-strings part that claims more strings than it could
@@ -84,15 +89,12 @@ pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
 /// reading a string, so a small file declaring trillions would end the R
 /// session. Each string takes at least five bytes (`<si/>`), and deflate
 /// expands a byte at most 1032-fold, which bounds the count by the part's
-/// compressed size.
-fn check_shared_strings(path: &str) -> Result<(), Failure> {
+/// compressed size, and that by the file's.
+fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
     use quick_xml::events::Event;
-    use std::io::Read;
-    let Ok(file) = File::open(path) else {
+    let file_len = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
         return Ok(()); // calamine says why
-    };
-    let Ok(mut zip) = zip::ZipArchive::new(BufReader::new(file)) else {
-        return Ok(());
     };
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
@@ -102,34 +104,30 @@ fn check_shared_strings(path: &str) -> Result<(), Failure> {
         if !named {
             continue;
         }
-        let most = f.compressed_size().saturating_mul(1032) / 5 + 1024;
-        let mut head = Vec::new();
-        if f.take(64 * 1024).read_to_end(&mut head).is_err() {
-            continue;
-        }
-        let mut reader = quick_xml::Reader::from_reader(head.as_slice());
+        let most = f.compressed_size().min(file_len).saturating_mul(1032) / 5 + 1024;
+        // Read up to the `sst` element, as calamine does, however far in
+        // it is.
+        let mut xml = quick_xml::Reader::from_reader(BufReader::new(f));
         let mut buf = Vec::new();
         loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                    if e.local_name().as_ref() == "sst" {
-                        let count = e
-                            .attributes()
-                            .flatten()
-                            .find(|a| a.key.local_name().as_ref() == "uniqueCount")
-                            .map(|a| {
-                                a.value
-                                    .bytes()
-                                    .filter(|b| b.is_ascii_digit())
-                                    .fold(0u64, |n, b| {
-                                        n.saturating_mul(10).saturating_add((b - b'0') as u64)
-                                    })
-                            });
-                        if let Some(n) = count.filter(|&n| n > most) {
-                            return Err(Failure::Corrupt(format!(
-                                "its shared strings claim {n} strings, more than the part can hold"
-                            )));
-                        }
+            match xml.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sst" => {
+                    let count = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == "uniqueCount")
+                        .map(|a| {
+                            a.value
+                                .bytes()
+                                .filter(|b| b.is_ascii_digit())
+                                .fold(0u64, |n, b| {
+                                    n.saturating_mul(10).saturating_add((b - b'0') as u64)
+                                })
+                        });
+                    if let Some(n) = count.filter(|&n| n > most) {
+                        return Err(Failure::Corrupt(format!(
+                            "its shared strings claim {n} strings, more than the part can hold"
+                        )));
                     }
                     break;
                 }
@@ -347,7 +345,7 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
 /// at least one cell in sixteen must hold something, so a small file
 /// cannot ask for far more memory than its own cells take.
 fn too_sparse(area: u64, filled: u64) -> bool {
-    area > i32::MAX as u64 || (area > 10_000_000 && area / 16 > filled)
+    area > i32::MAX as u64 || (area > 10_000_000 && area > filled.saturating_mul(16))
 }
 
 /// A cell as R sees it: kind, pad, number and text.
