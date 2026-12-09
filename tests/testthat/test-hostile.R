@@ -319,3 +319,35 @@ test_that("zip entries that share their bytes are refused before reading or copy
   expect_error(write_cells(path, 1, A2 = 98), msg)
   expect_identical(readBin(path, "raw", file.size(path)), before)
 })
+
+test_that("an edit refuses a part not in UTF-8 rather than misread or garble it", {
+  path <- temp_copy(fixture("latin1-sheet.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_cells(path, "Births", A1 = "Année"),
+    "xl/worksheets/sheet1.xml is encoded as ISO-8859-1"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+  # A table read as UTF-8 from UTF-16 bytes would not be found, and
+  # replacing the sheet would clear its cells and leave the table.
+  path <- temp_copy(fixture("utf16-table.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_sheet(data.frame(year = 2023), path, sheet = "Births"),
+    "xl/tables/table1.xml is encoded as UTF-16"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("an edit refuses a sheet whose row gives its cells' prefix another namespace", {
+  path <- temp_copy(fixture("rebound-row.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", A1 = "Year"), "gives the namespace prefix its cells are written with another meaning")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("a rewritten cell keeps an explicit s=\"0\" over its column's format", {
+  path <- temp_copy(fixture("zero-style.xlsx"))
+  write_cells(path, "Rates", B2 = 0.105)
+  expect_match(part_text(zip_parts(path), "xl/worksheets/sheet1.xml"), '<c r="B2" s="0"')
+})

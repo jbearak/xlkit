@@ -1131,6 +1131,79 @@ def edit_tables():
     print("wrote", os.path.relpath(save_to, ROOT))
 
 
+def edit_encodings():
+    """Workbooks an edit must refuse or keep as they are: parts not in
+    UTF-8, a row that rebinds the cells' namespace, and a cell whose
+    explicit s="0" overrides its column's format."""
+    main_ns = b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    sheet = "xl/worksheets/sheet1.xml"
+
+    def births_sheet():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        return wb
+
+    def declare(enc):
+        def change(name, data):
+            if name == sheet:
+                data = re.sub(rb"^<\?xml[^>]*\?>", b"", data)
+                data = b'<?xml version="1.0" encoding="' + enc + b'"?>' + data
+            return data
+        return change
+
+    # The sheet says it is in ISO-8859-1; text written as UTF-8 would be
+    # misread.
+    save(births_sheet(), os.path.join(FIXTURES, "latin1-sheet.xlsx"), declare(b"ISO-8859-1"))
+
+    # The table part is in UTF-16, so an edit reading it as UTF-8 would
+    # find no table and clear its cells while the table stayed.
+    wb = births_sheet()
+    wb.active.add_table(Table(displayName="BirthsTable", ref="A1:B3"))
+
+    def utf16(name, data):
+        if name == "xl/tables/table1.xml":
+            data = re.sub(rb"^<\?xml[^>]*\?>", b"", data)
+            data = ('<?xml version="1.0" encoding="UTF-16"?>' + data.decode()).encode("utf-16")
+        return data
+
+    save(wb, os.path.join(FIXTURES, "utf16-table.xlsx"), utf16)
+
+    # The first row's cells use s: for SpreadsheetML and the row makes
+    # another namespace the default, so an unprefixed <c> written there
+    # would not be a cell.
+    def rebound(name, data):
+        if name == sheet:
+            start = data.index(b"<row ")
+            end = data.index(b"</row>", start) + len(b"</row>")
+            row = data[start:end].replace(b"<", b"<s:").replace(b"<s:/", b"</s:")
+            row = row.replace(b"<s:row ", b'<s:row xmlns:s="' + main_ns +
+                              b'" xmlns="urn:example:annotations" ', 1)
+            data = data[:start] + row + data[end:]
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "rebound-row.xlsx"), rebound)
+
+    # Column B shows rates as percentages; B2 says s="0" to show General.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rates"
+    ws.column_dimensions["B"].number_format = "0.00%"
+    ws.append(["age", "asfr"])
+    ws.append([25, 0.105])
+
+    def zero(name, data):
+        if name == sheet:
+            old = b'r="B2" t="n"'
+            assert old in data
+            data = data.replace(old, b'r="B2" s="0" t="n"')
+        return data
+
+    save(wb, os.path.join(FIXTURES, "zero-style.xlsx"), zero)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1149,6 +1222,7 @@ def main():
     hostile()
     scoped_names()
     edit_tables()
+    edit_encodings()
 
 
 if __name__ == "__main__":

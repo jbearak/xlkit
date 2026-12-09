@@ -38,6 +38,10 @@ pub enum Refusal {
     InvalidReference,
     InvalidRange,
     TooDeep,
+    /// An element inside `<sheetData>` binds the prefix (or, unprefixed,
+    /// the default namespace) the new cells are written with to another
+    /// namespace, so a new `<c>` there would not be a SpreadsheetML cell.
+    NamespaceRebound,
 }
 
 impl Refusal {
@@ -50,6 +54,7 @@ impl Refusal {
             Refusal::InvalidReference => "invalid-cell-reference",
             Refusal::InvalidRange => "invalid-range-reference",
             Refusal::TooDeep => "elements-nested-too-deeply",
+            Refusal::NamespaceRebound => "namespace-rebound-inside-sheet-data",
         }
     }
 }
@@ -1118,6 +1123,24 @@ pub fn structure(xml: &[u8]) -> Structure {
         {
             consider(&mut out, 1, start, 1, Refusal::ForeignNamespace);
         }
+        if in_sheet_data && !authoritative {
+            // New cells take sheetData's prefix (prefix_of in write_cells),
+            // so a row or cell that binds that prefix to another namespace
+            // would put them outside SpreadsheetML.
+            let sd_name = &out.sheet_data_name;
+            let rebound = match sd_name.iter().position(|&c| c == b':') {
+                None => {
+                    decl.unreadable_default || decl.default.as_deref().is_some_and(|d| d != &*ws_ns)
+                }
+                Some(c) => decl
+                    .bindings
+                    .iter()
+                    .any(|(b, n)| b.as_bytes() == &sd_name[..c] && n.as_str() != &*ws_ns),
+            };
+            if rebound {
+                consider(&mut out, 1, start, 2, Refusal::NamespaceRebound);
+            }
+        }
         if in_sheet_data && exact_ac {
             consider(&mut out, 1, start, 0, Refusal::MarkupCompatibility);
         }
@@ -1482,9 +1505,11 @@ pub fn number_text(x: f64) -> String {
 
 fn cell_xml(e: &Edit, style: Option<u32>, p: &str) -> String {
     let r = cell_ref(e.row, e.col);
+    // An explicit s="0" is kept: without it the cell would take its
+    // row's or column's format on a later edit.
     let s = match style {
-        Some(s) if s != 0 => format!(" s=\"{s}\""),
-        _ => String::new(),
+        Some(s) => format!(" s=\"{s}\""),
+        None => String::new(),
     };
     match &e.value {
         Value::Blank | Value::Restyle => format!("<{p}c r=\"{r}\"{s}/>"),
@@ -1718,8 +1743,8 @@ pub fn apply_edits(
                 let style = styler.style(i, true, existing, inherited);
                 if e.value == Value::Restyle {
                     let new = match style {
-                        Some(s) if s != 0 => set_attr(&tag, "s", &s.to_string()),
-                        _ => remove_attr(&tag, "s"),
+                        Some(s) => set_attr(&tag, "s", &s.to_string()),
+                        None => remove_attr(&tag, "s"),
                     };
                     if new != tag {
                         splices.push(Splice {
