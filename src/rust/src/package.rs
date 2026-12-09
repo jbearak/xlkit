@@ -274,11 +274,16 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
     let entry = zip
         .by_name(&workbook)
         .map_err(|e| Failure::Corrupt(e.to_string()))?;
+    let compressed = entry.compressed_size();
+    let mut defined = 0u64;
     let mut reader = NsReader::from_reader(BufReader::new(entry));
     calamine_config(reader.config_mut());
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "definedName" => {
+                defined += 1;
+            }
             Ok(Event::Start(e)) if e.local_name().as_ref() == "sheet" => {
                 let mut name = None;
                 let mut ids = Vec::new();
@@ -357,7 +362,7 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
     }
     match failure {
         Some(m) => Err(Failure::Corrupt(m)),
-        None => Ok(()),
+        None => crate::read::check_elements(defined, compressed, "defined names", &workbook),
     }
 }
 

@@ -319,3 +319,64 @@ test_that("zip entries that share their bytes are refused before reading or copy
   expect_error(write_cells(path, 1, A2 = 98), msg)
   expect_identical(readBin(path, "raw", file.size(path)), before)
 })
+
+test_that("an edit refuses a part not in UTF-8 rather than misread or garble it", {
+  path <- temp_copy(fixture("latin1-sheet.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_cells(path, "Births", A1 = "Année"),
+    "xl/worksheets/sheet1.xml is encoded as ISO-8859-1"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+  # A table read as UTF-8 from UTF-16 bytes would not be found, and
+  # replacing the sheet would clear its cells and leave the table.
+  path <- temp_copy(fixture("utf16-table.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_sheet(data.frame(year = 2023), path, sheet = "Births"),
+    "xl/tables/table1.xml is encoded as UTF-16"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("an edit refuses a sheet whose row gives its cells' prefix another namespace", {
+  path <- temp_copy(fixture("rebound-row.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", A1 = "Year"), "gives the namespace prefix its cells are written with another meaning")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("a rewritten cell keeps an explicit s=\"0\" over its column's format", {
+  path <- temp_copy(fixture("zero-style.xlsx"))
+  write_cells(path, "Rates", B2 = 0.105)
+  expect_match(part_text(zip_parts(path), "xl/worksheets/sheet1.xml"), '<c r="B2" s="0"')
+})
+
+test_that("a cell past Excel's last row or column is refused", {
+  expect_error(read_xlsx(fixture("past-last-column.xlsx")), "a cell past Excel's last row or column \\(row 1, column 16385\\)")
+  expect_error(read_xlsx(fixture("past-last-row.xlsx")), "a cell past Excel's last row or column \\(row 1048577, column 1\\)")
+})
+
+test_that("more elements of a kind than a part its size could need are refused", {
+  expect_error(xlsx_sheets(fixture("many-strings.xlsx")), "xl/sharedStrings.xml has 1049577 shared strings")
+  expect_error(read_xlsx(fixture("many-fonts.xlsx")), "xl/styles.xml has 1049577 fonts")
+  expect_error(xlsx_sheets(fixture("many-names.xlsx")), "xl/workbook.xml has 1049576 defined names")
+  expect_error(read_xlsx(fixture("many-merges.xlsx")), "sheet \"Births\" has 1049576 merged ranges")
+  # The edit reads the styles part whole as well.
+  path <- temp_copy(fixture("many-fonts.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", C4 = 1), "fonts")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+  # A styles part under another name is counted too.
+  path <- temp_copy(fixture("renamed-styles.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", C4 = 1), "xl/look.xml has [0-9]+ tags")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("an edit refuses a sheet whose rows lack a reference", {
+  path <- temp_copy(fixture("row-without-ref.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Births", A2 = 2021), "a row has no reference \\(r\\)")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})

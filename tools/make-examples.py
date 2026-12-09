@@ -1131,6 +1131,182 @@ def edit_tables():
     print("wrote", os.path.relpath(save_to, ROOT))
 
 
+def edit_encodings():
+    """Workbooks an edit must refuse or keep as they are: parts not in
+    UTF-8, a row that rebinds the cells' namespace, and a cell whose
+    explicit s="0" overrides its column's format."""
+    main_ns = b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    sheet = "xl/worksheets/sheet1.xml"
+
+    def births_sheet():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        return wb
+
+    def declare(enc):
+        def change(name, data):
+            if name == sheet:
+                data = re.sub(rb"^<\?xml[^>]*\?>", b"", data)
+                data = b'<?xml version="1.0" encoding="' + enc + b'"?>' + data
+            return data
+        return change
+
+    # The sheet says it is in ISO-8859-1; text written as UTF-8 would be
+    # misread.
+    save(births_sheet(), os.path.join(FIXTURES, "latin1-sheet.xlsx"), declare(b"ISO-8859-1"))
+
+    # The table part is in UTF-16, so an edit reading it as UTF-8 would
+    # find no table and clear its cells while the table stayed.
+    wb = births_sheet()
+    wb.active.add_table(Table(displayName="BirthsTable", ref="A1:B3"))
+
+    def utf16(name, data):
+        if name == "xl/tables/table1.xml":
+            data = re.sub(rb"^<\?xml[^>]*\?>", b"", data)
+            data = ('<?xml version="1.0" encoding="UTF-16"?>' + data.decode()).encode("utf-16")
+        return data
+
+    save(wb, os.path.join(FIXTURES, "utf16-table.xlsx"), utf16)
+
+    # The first row's cells use s: for SpreadsheetML and the row makes
+    # another namespace the default, so an unprefixed <c> written there
+    # would not be a cell.
+    def rebound(name, data):
+        if name == sheet:
+            start = data.index(b"<row ")
+            end = data.index(b"</row>", start) + len(b"</row>")
+            row = data[start:end].replace(b"<", b"<s:").replace(b"<s:/", b"</s:")
+            row = row.replace(b"<s:row ", b'<s:row xmlns:s="' + main_ns +
+                              b'" xmlns="urn:example:annotations" ', 1)
+            data = data[:start] + row + data[end:]
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "rebound-row.xlsx"), rebound)
+
+    # Column B shows rates as percentages; B2 says s="0" to show General.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rates"
+    ws.column_dimensions["B"].number_format = "0.00%"
+    ws.append(["age", "asfr"])
+    ws.append([25, 0.105])
+
+    def zero(name, data):
+        if name == sheet:
+            old = b'r="B2" t="n"'
+            assert old in data
+            data = data.replace(old, b'r="B2" s="0" t="n"')
+        return data
+
+    save(wb, os.path.join(FIXTURES, "zero-style.xlsx"), zero)
+
+
+def element_counts():
+    """Small workbooks with cells past Excel's last row or column, or with
+    more of one kind of element than xlkit reads from a part their size,
+    and a sheet whose rows say which they are only by their order."""
+    many = (1 << 20) + 1000
+    sheet = "xl/worksheets/sheet1.xml"
+
+    def births_sheet():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        return wb
+
+    def sheet_data(body):
+        def change(name, data):
+            if name == sheet:
+                data = re.sub(rb"<sheetData>.*</sheetData>", body, data, flags=re.S)
+            return data
+        return change
+
+    # A cell without a reference goes after the one before it: here, one
+    # column past XFD.
+    save(births_sheet(), os.path.join(FIXTURES, "past-last-column.xlsx"),
+         sheet_data(b'<sheetData><row r="1"><c r="XFD1"><v>1</v></c><c><v>2</v></c></row></sheetData>'))
+    save(births_sheet(), os.path.join(FIXTURES, "past-last-row.xlsx"),
+         sheet_data(b'<sheetData><row r="1048577"><c r="A1048577"><v>1</v></c></row></sheetData>'))
+
+    def more(part, close, element):
+        def change(name, data):
+            if name == part:
+                assert close in data
+                data = data.replace(close, element * many + close, 1)
+            return data
+        return change
+
+    # openpyxl writes text inline, so the shared strings are added.
+    sst = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" '
+           b'uniqueCount="1"><si><t>births</t></si>' + b"<si/>" * many + b"</sst>")
+
+    def strings(name, data):
+        if name == "xl/_rels/workbook.xml.rels":
+            data = data.replace(b"</Relationships>", (
+                b'<Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'))
+        elif name == "[Content_Types].xml":
+            data = data.replace(b"</Types>", (
+                b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+                b'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'))
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-strings.xlsx"), strings,
+         [("xl/sharedStrings.xml", sst)])
+    save(births_sheet(), os.path.join(FIXTURES, "many-fonts.xlsx"),
+         more("xl/styles.xml", b"</fonts>", b"<font/>"))
+
+    def names(name, data):
+        if name == "xl/workbook.xml":
+            listed = b'<definedName name="Births">Births!$B$2</definedName>' * many
+            data = re.sub(rb"<definedNames\s*/>", b"", data)
+            assert b"</sheets>" in data and b"definedName" not in data
+            data = data.replace(b"</sheets>", b"</sheets><definedNames>" + listed + b"</definedNames>", 1)
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-names.xlsx"), names)
+
+    def merges(name, data):
+        if name == sheet:
+            cells = b'<mergeCells>' + b'<mergeCell ref="C1:D1"/>' * many + b"</mergeCells>"
+            data = data.replace(b"</sheetData>", b"</sheetData>" + cells, 1)
+        return data
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-merges.xlsx"), merges)
+
+    # The relationship names a styles part not called styles.xml, which
+    # holds millions of tiny elements in its fonts: the edit counts the
+    # part it reads, whatever its name.
+    looks = {}
+
+    def renamed_styles(name, data):
+        if name == "xl/styles.xml":
+            assert b"</fonts>" in data
+            looks["xl/look.xml"] = data.replace(b"</fonts>", b"<a/>" * ((1 << 22) + 1000) + b"</fonts>", 1)
+        elif name == "xl/_rels/workbook.xml.rels":
+            assert b'Target="styles.xml"' in data
+            data = data.replace(b'Target="styles.xml"', b'Target="look.xml"', 1)
+        return data
+
+    wb = births_sheet()
+    buf = io.BytesIO()
+    wb.save(buf)
+    renamed_styles("xl/styles.xml", zipfile.ZipFile(buf).read("xl/styles.xml"))
+    save(births_sheet(), os.path.join(FIXTURES, "renamed-styles.xlsx"), renamed_styles,
+         [("xl/look.xml", looks["xl/look.xml"])])
+
+    # The second row has no r, so it is row 2 only because it follows row 1.
+    save(births_sheet(), os.path.join(FIXTURES, "row-without-ref.xlsx"),
+         sheet_data(b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>year</t></is></c></row>'
+                    b'<row/><row r="3"><c r="A3"><v>2022</v></c></row></sheetData>'))
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1149,6 +1325,8 @@ def main():
     hostile()
     scoped_names()
     edit_tables()
+    edit_encodings()
+    element_counts()
 
 
 if __name__ == "__main__":

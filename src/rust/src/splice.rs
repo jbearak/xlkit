@@ -38,6 +38,13 @@ pub enum Refusal {
     InvalidReference,
     InvalidRange,
     TooDeep,
+    /// An element inside `<sheetData>` binds the prefix (or, unprefixed,
+    /// the default namespace) the new cells are written with to another
+    /// namespace, so a new `<c>` there would not be a SpreadsheetML cell.
+    NamespaceRebound,
+    /// A `<row>` without a readable `r`: which row it is follows only from
+    /// the rows before it, and a new row could repeat its number.
+    MissingRowReference,
 }
 
 impl Refusal {
@@ -50,6 +57,8 @@ impl Refusal {
             Refusal::InvalidReference => "invalid-cell-reference",
             Refusal::InvalidRange => "invalid-range-reference",
             Refusal::TooDeep => "elements-nested-too-deeply",
+            Refusal::NamespaceRebound => "namespace-rebound-inside-sheet-data",
+            Refusal::MissingRowReference => "missing-row-reference",
         }
     }
 }
@@ -982,6 +991,9 @@ pub fn structure(xml: &[u8]) -> Structure {
     let mut pos = 0;
     let mut saw_root = false;
     let mut saw_sheet_data = false;
+    // Where sheetData's prefix ends, found once: its name can be long, and
+    // every element inside it is checked against the prefix.
+    let mut sd_colon: Option<usize> = None;
     let mut ws_ns: Rc<str> = Rc::from(SPREADSHEETML_NS);
     let mut out = Structure {
         sheet_data: None,
@@ -1098,6 +1110,7 @@ pub fn structure(xml: &[u8]) -> Structure {
                 consider(&mut out, 1, start, 1, Refusal::ForeignNamespace);
             }
             out.sheet_data_name = qname.as_bytes().to_vec();
+            sd_colon = out.sheet_data_name.iter().position(|&c| c == b':');
             let sd = first_by_local(xml, b"sheetData", start, xml.len()).map(|(_, s)| s);
             out.sheet_data = sd;
             let Some(sd) = sd else { break };
@@ -1117,6 +1130,24 @@ pub fn structure(xml: &[u8]) -> Structure {
             && (ns != ws_ns || decl.unreadable_default)
         {
             consider(&mut out, 1, start, 1, Refusal::ForeignNamespace);
+        }
+        if in_sheet_data && !authoritative {
+            // New cells take sheetData's prefix (prefix_of in write_cells),
+            // so a row or cell that binds that prefix to another namespace
+            // would put them outside SpreadsheetML.
+            let sd_name = &out.sheet_data_name;
+            let rebound = match sd_colon {
+                None => {
+                    decl.unreadable_default || decl.default.as_deref().is_some_and(|d| d != &*ws_ns)
+                }
+                Some(c) => decl
+                    .bindings
+                    .iter()
+                    .any(|(b, n)| b.as_bytes() == &sd_name[..c] && n.as_str() != &*ws_ns),
+            };
+            if rebound {
+                consider(&mut out, 1, start, 2, Refusal::NamespaceRebound);
+            }
         }
         if in_sheet_data && exact_ac {
             consider(&mut out, 1, start, 0, Refusal::MarkupCompatibility);
@@ -1199,6 +1230,16 @@ pub fn scan_rows(
             break;
         };
         let index = row_index(xml, start, tag_end);
+        if index.is_none() {
+            first = earlier(
+                first,
+                Candidate {
+                    start,
+                    rank: 2,
+                    code: Refusal::MissingRowReference,
+                },
+            );
+        }
         if is_self_closing(xml, start, tag_end) {
             if let Some(r) = index {
                 out.rows
@@ -1482,9 +1523,11 @@ pub fn number_text(x: f64) -> String {
 
 fn cell_xml(e: &Edit, style: Option<u32>, p: &str) -> String {
     let r = cell_ref(e.row, e.col);
+    // An explicit s="0" is kept: without it the cell would take its
+    // row's or column's format on a later edit.
     let s = match style {
-        Some(s) if s != 0 => format!(" s=\"{s}\""),
-        _ => String::new(),
+        Some(s) => format!(" s=\"{s}\""),
+        None => String::new(),
     };
     match &e.value {
         Value::Blank | Value::Restyle => format!("<{p}c r=\"{r}\"{s}/>"),
@@ -1718,8 +1761,8 @@ pub fn apply_edits(
                 let style = styler.style(i, true, existing, inherited);
                 if e.value == Value::Restyle {
                     let new = match style {
-                        Some(s) if s != 0 => set_attr(&tag, "s", &s.to_string()),
-                        _ => remove_attr(&tag, "s"),
+                        Some(s) => set_attr(&tag, "s", &s.to_string()),
+                        None => remove_attr(&tag, "s"),
                     };
                     if new != tag {
                         splices.push(Splice {
@@ -2170,6 +2213,31 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(found, Some((xml.len() - 8, xml.len())));
         assert_eq!(EndTag::new(b"row").find(b"</rowx>", 0, &ign, 7), None);
+    }
+
+    #[test]
+    fn a_row_that_rebinds_the_cells_prefix_is_refused() {
+        let main = SPREADSHEETML_NS;
+        let edit = [Edit {
+            row: 0,
+            col: 1,
+            value: Value::Number(1.0),
+        }];
+        let run = |xml: String| apply_edits(xml.as_bytes(), &edit, &mut KeepStyle);
+        // A prefixed sheetData whose row binds the prefix elsewhere.
+        let prefixed = format!(
+            r#"<x:worksheet xmlns:x="{main}"><x:sheetData><s:row r="1" xmlns:x="urn:other" xmlns:s="{main}"><s:c r="A1"><s:v>1</s:v></s:c></s:row></x:sheetData></x:worksheet>"#
+        );
+        assert_eq!(
+            run(prefixed).err(),
+            Some(SpliceError::Refused(Refusal::NamespaceRebound))
+        );
+        // Declaring the same namespace again changes nothing.
+        let same = format!(
+            r#"<worksheet xmlns="{main}"><sheetData><row r="1" xmlns="{main}"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#
+        );
+        let out = String::from_utf8(run(same).unwrap().xml).unwrap();
+        assert!(out.contains(r#"<c r="B1"><v>1</v></c>"#), "{out}");
     }
 
     #[test]

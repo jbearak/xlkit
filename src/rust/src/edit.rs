@@ -195,6 +195,9 @@ impl Package {
         let mut zip =
             ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
         crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
+        // The styles part is read whole and each font, fill and border
+        // kept, so it is held to the reader's bounds.
+        crate::read::check_styles(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
@@ -230,9 +233,90 @@ impl Package {
                 "{name}: it holds more than the {size} bytes its zip entry says"
             )));
         }
+        if let Some(enc) = foreign_encoding(&out) {
+            return Err(Failure::Corrupt(format!(
+                "its part {name} is encoded as {enc}, and xlkit edits only parts in UTF-8"
+            )));
+        }
+        // A declaration in an encoding that is not ASCII-compatible (EBCDIC,
+        // say) is not seen above; its bytes are not UTF-8 text starting
+        // with `<`, which the byte scanner needs.
+        if !utf8_xml(&out) {
+            return Err(Failure::Corrupt(format!(
+                "its part {name} is not XML in UTF-8, and xlkit edits only parts in UTF-8"
+            )));
+        }
         Ok(Some(out))
     }
 }
+
+/// The encoding of an XML part that is not UTF-8, which the editor reads
+/// as UTF-8 and writes UTF-8 into: a UTF-16 or UTF-32 byte order or an
+/// `encoding` declaration naming anything else. Such a part is refused
+/// rather than misread or garbled. Every part the editor reads is XML.
+fn foreign_encoding(xml: &[u8]) -> Option<String> {
+    match xml {
+        [0xFE, 0xFF, ..] | [0xFF, 0xFE, ..] | [0, 0x3C, ..] | [0x3C, 0, ..] => {
+            return Some("UTF-16".to_string())
+        }
+        [0, 0, ..] => return Some("UTF-32".to_string()),
+        _ => {}
+    }
+    let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
+    let rest = xml.strip_prefix(b"<?xml")?;
+    if !rest.first().is_some_and(|c| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let end = rest.windows(2).position(|w| w == b"?>")?;
+    let decl = &rest[..end];
+    let at = decl.windows(8).position(|w| w == b"encoding")?;
+    let mut i = at + 8;
+    let skip = |i: &mut usize| {
+        while decl.get(*i).is_some_and(|c| c.is_ascii_whitespace()) {
+            *i += 1;
+        }
+    };
+    skip(&mut i);
+    if decl.get(i) != Some(&b'=') {
+        return Some("an unreadable encoding".to_string());
+    }
+    i += 1;
+    skip(&mut i);
+    let q = decl.get(i).copied().filter(|&q| q == b'"' || q == b'\'');
+    let Some(q) = q else {
+        return Some("an unreadable encoding".to_string());
+    };
+    let value = &decl[i + 1..];
+    let Some(len) = value.iter().position(|&c| c == q) else {
+        return Some("an unreadable encoding".to_string());
+    };
+    let enc = String::from_utf8_lossy(&value[..len]).into_owned();
+    let utf8 = enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8");
+    (!utf8).then_some(enc)
+}
+
+/// Whether `xml` is UTF-8 whose first character, after an optional byte
+/// order mark and white space, is `<` (or that is empty).
+fn utf8_xml(xml: &[u8]) -> bool {
+    if std::str::from_utf8(xml).is_err() {
+        return false;
+    }
+    let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
+    match xml
+        .iter()
+        .find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        None => true,
+        Some(&c) => c == b'<',
+    }
+}
+
+/// The most tags a styles part may hold for an edit. The editor copies
+/// each font, fill, border and cell format it finds, tens of bytes apiece
+/// beyond the part itself, so a part of millions of tiny elements would
+/// take gigabytes. Excel caps a workbook at 64,000 cell formats, a small
+/// part of this.
+const STYLE_TAGS: usize = 1 << 22;
 
 /// The `_rels` part of a part.
 fn rels_name(part: &str) -> String {
@@ -1060,7 +1144,20 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
         .find(|r| r.typ.ends_with("/styles"))
         .map(|r| r.target.clone());
     let styles = match &styles_part {
-        Some(p) => pkg.read(p)?.and_then(Styles::parse),
+        Some(p) => match pkg.read(p)? {
+            Some(xml) => {
+                // Counted on the part the relationship names, whatever it
+                // is called.
+                let tags = memchr::memchr_iter(b'<', &xml).count();
+                if tags > STYLE_TAGS {
+                    return Err(Failure::Corrupt(format!(
+                        "its styles part {p} has {tags} tags, more than the {STYLE_TAGS} xlkit edits"
+                    )));
+                }
+                Styles::parse(xml)
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -1805,6 +1902,50 @@ fn write_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_must_be_utf8_text_starting_with_a_tag() {
+        assert!(utf8_xml(b""));
+        assert!(utf8_xml(b"<a/>"));
+        assert!(utf8_xml(b"\xEF\xBB\xBF\r\n <a>caf\xC3\xA9</a>"));
+        // "<?xml" in EBCDIC (CP037).
+        assert!(!utf8_xml(b"\x4C\x6F\xA7\x94\x93"));
+        // Latin-1 text with no declaration.
+        assert!(!utf8_xml(b"<a>caf\xE9</a>"));
+    }
+
+    #[test]
+    fn only_utf8_parts_are_edited() {
+        let ok: &[&[u8]] = &[
+            b"<worksheet/>",
+            b"<?xml version=\"1.0\"?><worksheet/>",
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<a/>",
+            b"\xEF\xBB\xBF<?xml version='1.0' encoding = 'utf8'?><a/>",
+        ];
+        for x in ok {
+            assert_eq!(foreign_encoding(x), None, "{}", String::from_utf8_lossy(x));
+        }
+        let refused: &[(&[u8], &str)] = &[
+            (
+                b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>",
+                "ISO-8859-1",
+            ),
+            (
+                b"<?xml version=\"1.0\" encoding='US-ASCII'?><a/>",
+                "US-ASCII",
+            ),
+            (b"\xFF\xFE<\0a\0/\0>\0", "UTF-16"),
+            (b"\xFE\xFF\0<\0a\0/\0>", "UTF-16"),
+            (b"<\0?\0x\0m\0l\0", "UTF-16"),
+            (
+                b"<?xml version=\"1.0\" encoding=UTF-8?><a/>",
+                "an unreadable encoding",
+            ),
+        ];
+        for (x, enc) in refused {
+            assert_eq!(foreign_encoding(x).as_deref(), Some(*enc));
+        }
+    }
 
     #[test]
     fn a_relationship_id_needs_the_relationships_namespace() {

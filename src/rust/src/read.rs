@@ -12,6 +12,10 @@ use std::fs::File;
 use std::io::BufReader;
 
 /// Cell kinds, as R sees them.
+/// Excel's rows and columns.
+const MAX_ROWS: u32 = 1 << 20;
+const MAX_COLS: u32 = 1 << 14;
+
 pub const EMPTY: u8 = 0;
 // 1 to 5 are the NumberKind values: number, date, date-time, time, duration.
 pub const BOOL: u8 = 6;
@@ -238,7 +242,9 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<u64, Failure> {
         if !named {
             continue;
         }
-        let most = f.compressed_size().min(file_len).saturating_mul(1032) / 5 + 1024;
+        let compressed = f.compressed_size();
+        let part = f.name().map(|n| n.into_owned()).unwrap_or_default();
+        let most = compressed.min(file_len).saturating_mul(1032) / 5 + 1024;
         // Read up to the `sst` element, as calamine does, however far in
         // it is.
         // calamine's settings, so the scan fails only where calamine would.
@@ -250,21 +256,31 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<u64, Failure> {
         config.expand_empty_elements = true;
         let mut buf = Vec::new();
         let mut claimed = 0;
+        let mut seen_sst = false;
+        // The strings calamine keeps, one for each `si`, counted to the end.
+        let mut strings = 0u64;
         loop {
             match xml.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sst" => {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                    if !seen_sst && e.local_name().as_ref() == "sst" =>
+                {
                     // The largest number after any `uniqueCount` key in the
                     // tag, so the check covers whichever one calamine reads.
                     claimed = largest_count(e.as_ref().as_bytes());
-                    break;
+                    seen_sst = true;
+                }
+                Ok(Event::Start(e)) if seen_sst && e.local_name().as_ref() == "si" => {
+                    strings += 1;
                 }
                 Ok(Event::Eof) => break,
+                Err(_) if seen_sst => break, // calamine says what is wrong
                 Err(e) => return Err(Failure::Corrupt(format!("its shared strings: {e}"))),
                 _ => {}
             }
             buf.clear();
         }
         drop(xml);
+        check_elements(strings, compressed, "shared strings", &part)?;
         // The bound above lets a part of a few kilobytes claim millions of
         // strings, room for which takes gigabytes. Past a million, the
         // part must really unzip to five bytes for each.
@@ -309,7 +325,7 @@ const STYLE_BUDGET: u64 = 256 << 20;
 /// characters and font names of at most 31, so a workbook Excel made
 /// needs a small part of the budget.
 /// Returns the most bytes the cell formats of any of them can take.
-fn check_styles<R: std::io::Read + std::io::Seek>(
+pub(crate) fn check_styles<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<u64, Failure> {
     let mut most = 0u64;
@@ -323,6 +339,8 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
         if !named {
             continue;
         }
+        let compressed = f.compressed_size();
+        let part = f.name().map(|n| n.into_owned()).unwrap_or_default();
         let mut xml = quick_xml::Reader::from_reader(BufReader::new(f));
         let config = xml.config_mut();
         config.check_end_names = false;
@@ -330,6 +348,7 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
         config.check_comments = false;
         config.expand_empty_elements = true;
         let (mut xfs, mut longest_code, mut longest_name) = (0u64, 0u64, 0u64);
+        let (mut fonts, mut fills, mut borders) = (0u64, 0u64, 0u64);
         let mut buf = Vec::new();
         loop {
             match xml.read_event_into(&mut buf) {
@@ -339,6 +358,9 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
                     "numFmt" => longest_code = longest_code.max(e.len() as u64),
                     "name" => longest_name = longest_name.max(e.len() as u64),
                     "xf" => xfs += 1,
+                    "font" => fonts += 1,
+                    "fill" => fills += 1,
+                    "border" => borders += 1,
                     _ => {}
                 },
                 Ok(Event::Eof) | Err(_) => break, // calamine says what is wrong
@@ -346,6 +368,9 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
             }
             buf.clear();
         }
+        check_elements(fonts, compressed, "fonts", &part)?;
+        check_elements(fills, compressed, "fills", &part)?;
+        check_elements(borders, compressed, "borders", &part)?;
         let each = std::mem::size_of::<calamine::Style>() as u64 + 64 + longest_code + longest_name;
         if xfs.saturating_mul(each) > STYLE_BUDGET {
             return Err(Failure::Corrupt(format!(
@@ -363,6 +388,36 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
 /// than a thousandfold.
 pub(crate) fn inflation_limit(compressed: u64) -> u64 {
     (256u64 << 20).max(compressed.saturating_mul(200))
+}
+
+/// The most elements of one kind (shared strings, fonts, fills, borders,
+/// merged ranges, defined names) a part of `compressed` bytes may hold:
+/// about a million, or beyond that one for each compressed byte. Each
+/// takes calamine, xlkit and R tens to hundreds of bytes, while `<si/>`
+/// repeated millions of times shrinks to almost nothing, so a file of a
+/// few hundred kilobytes could otherwise take gigabytes. A workbook
+/// Excel made holds far fewer than a million fonts, fills, borders or
+/// names, and its distinct strings or merged ranges take more than a
+/// compressed byte each.
+pub(crate) fn element_allowance(compressed: u64) -> u64 {
+    (1u64 << 20).max(compressed)
+}
+
+/// Refuse `count` elements of a kind, `what`, in `part`, past
+/// `element_allowance()`.
+pub(crate) fn check_elements(
+    count: u64,
+    compressed: u64,
+    what: &str,
+    part: &str,
+) -> Result<(), Failure> {
+    let most = element_allowance(compressed);
+    if count > most {
+        return Err(Failure::Corrupt(format!(
+            "its part {part} has {count} {what}, more than the {most} xlkit reads from a part its size"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a package with a part that unzips to more than
@@ -575,6 +630,15 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
     let is_1904 = wb.has_1904_epoch();
     let styles = wb.worksheet_style(sheet).map_err(failure)?;
     let merged = wb.merge_cells_by_sheet_name(sheet).map_err(failure)?;
+    // calamine keeps no more than 16 bytes for each; xlkit and R take
+    // far more.
+    let merge_count = merged.len() as u64;
+    if merge_count > element_allowance(0) {
+        return Err(Failure::Corrupt(format!(
+            "sheet \"{sheet}\" has {merge_count} merged ranges, more than the {} xlkit reads",
+            element_allowance(0)
+        )));
+    }
 
     let mut grid = Grid {
         first_row: 0,
@@ -617,6 +681,16 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
     let mut shared: HashMap<(usize, usize), i32> = HashMap::new();
     while let Some(cell) = reader.next_cell().map_err(failure)? {
         let pos = cell.get_position();
+        // Past Excel's last row or column: a cell without a reference
+        // goes after the one before it, so a few kilobytes could give a
+        // row of millions of columns.
+        if pos.0 >= MAX_ROWS || pos.1 >= MAX_COLS {
+            return Err(Failure::Corrupt(format!(
+                "sheet \"{sheet}\" has a cell past Excel's last row or column (row {}, column {})",
+                pos.0 as u64 + 1,
+                pos.1 as u64 + 1
+            )));
+        }
         let key = match cell.get_value() {
             DataRef::SharedString(s) => Some((s.as_ptr() as usize, s.len())),
             _ => None,

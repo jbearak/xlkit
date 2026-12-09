@@ -408,7 +408,9 @@ refusal_reasons <- c(
   "missing-cell-reference" = "a cell has no reference (r), so only the order of the cells says where it is",
   "invalid-cell-reference" = "a cell's reference (r) is not one Excel writes, such as A01 or a1",
   "invalid-range-reference" = "the range (ref) of a merged range or formula cannot be read, so which cells it covers is unknown",
-  "elements-nested-too-deeply" = "its elements are nested more than 256 deep"
+  "elements-nested-too-deeply" = "its elements are nested more than 256 deep",
+  "missing-row-reference" = "a row has no reference (r) that can be read, so only the order of the rows says which row it is",
+  "namespace-rebound-inside-sheet-data" = "a row or cell gives the namespace prefix its cells are written with another meaning, so a new cell there would not be read as a cell"
 )
 
 grouped_what <- c(shared = "a shared formula", array = "an array formula", dataTable = "a data table")
