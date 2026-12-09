@@ -103,19 +103,20 @@ fn resolve(base_dir: &str, target: &str) -> String {
     parts.join("/")
 }
 
+/// The relationships part of a part.
+fn rels_name(part_name: &str) -> String {
+    match part_name.rfind('/') {
+        Some(i) => format!("{}/_rels/{}.rels", &part_name[..i], &part_name[i + 1..]),
+        None => format!("_rels/{part_name}.rels"),
+    }
+}
+
 fn rels<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     part_name: &str,
 ) -> HashMap<String, (String, String)> {
-    let (dir, file) = match part_name.rfind('/') {
-        Some(i) => (&part_name[..i], &part_name[i + 1..]),
-        None => ("", part_name),
-    };
-    let rels_name = if dir.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{dir}/_rels/{file}.rels")
-    };
+    let dir = part_name.rfind('/').map_or("", |i| &part_name[..i]);
+    let rels_name = rels_name(part_name);
     let mut out = HashMap::new();
     each_element(
         zip,
@@ -233,11 +234,11 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
     }
     if lower.contains_key("_rels/.rels") {
         let mut target = None;
-        for (_, typ, t) in strict_rels(zip, "_rels/.rels")? {
+        strict_rels(zip, "_rels/.rels", |_, typ, t| {
             if typ.ends_with("/relationships/officeDocument") {
                 target = Some(t);
             }
-        }
+        })?;
         if let Some(t) = target {
             if !t
                 .strip_prefix('/')
@@ -256,18 +257,9 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
     let workbook = "xl/workbook.xml".to_string();
     let mut wb_rels = HashMap::new();
     if lower.contains_key("xl/_rels/workbook.xml.rels") {
-        for (id, _, target) in strict_rels(zip, "xl/_rels/workbook.xml.rels")? {
-            // calamine keeps the last relationship with an id, and the
-            // editor the first.
-            if wb_rels
-                .insert(id.clone(), resolve("xl", &target).to_ascii_lowercase())
-                .is_some()
-            {
-                return Err(Failure::Corrupt(format!(
-                    "its workbook has two relationships with id \"{id}\""
-                )));
-            }
-        }
+        strict_rels(zip, "xl/_rels/workbook.xml.rels", |id, _, target| {
+            wb_rels.insert(id, resolve("xl", &target).to_ascii_lowercase());
+        })?;
     }
     // Each sheet must have a name and exactly one relationship id, in the
     // relationships namespace: calamine takes the last attribute named
@@ -302,6 +294,17 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
                     }
                 }
                 if failure.is_some() {
+                    break;
+                }
+                // A name with an empty prefix or local part, or two colons,
+                // could be read as an id by one reader and not another.
+                let odd = attrs.iter().find(|a| {
+                    let k: &str = a.key.as_ref();
+                    k.matches(':').count() > 1 || k.starts_with(':') || k.ends_with(':')
+                });
+                if let Some(a) = odd {
+                    let k: &str = a.key.as_ref();
+                    failure = Some(format!("its workbook has a sheet attribute named \"{k}\""));
                     break;
                 }
                 for a in attrs {
@@ -367,53 +370,86 @@ fn calamine_config(config: &mut quick_xml::reader::Config) {
     config.expand_empty_elements = true;
 }
 
-/// The (Id, Type, Target) of each relationship in a relationships part,
-/// read as calamine reads them: up to the end of the first
-/// `Relationships` element. Anything calamine could read differently, or
-/// not at all, is an error.
+/// The most relationships a workbook's relationships part may have: one
+/// for each sheet, and a few more. Excel's own workbooks have far fewer.
+const MOST_RELATIONSHIPS: usize = 100_000;
+
+/// Call `f` with the Id, Type and Target of each relationship in a
+/// relationships part, read as calamine reads them: within the first
+/// `Relationships` element. Anything calamine or xlkit's editor could read
+/// differently is an error: a relationship without an Id or Target, two
+/// with one Id, one outside that element, a reader or attribute error, an
+/// Id or Target written with entities or white space that normalizing
+/// would change, or more than `MOST_RELATIONSHIPS`.
 fn strict_rels<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     name: &str,
-) -> Result<Vec<(String, String, String)>, Failure> {
+    mut f: impl FnMut(String, String, String),
+) -> Result<(), Failure> {
     let bad = |e: String| Failure::Corrupt(format!("its part {name} could not be read: {e}"));
     let entry = zip.by_name(name).map_err(|e| bad(e.to_string()))?;
     let mut reader = Reader::from_reader(BufReader::new(entry));
     calamine_config(reader.config_mut());
     let mut buf = Vec::new();
-    let mut inside = false;
-    let mut out = Vec::new();
+    // 0 before the Relationships element, 1 inside it, 2 after it.
+    let mut stage = 0;
+    let mut ids = HashSet::new();
     loop {
         match reader
             .read_event_into(&mut buf)
             .map_err(|e| bad(e.to_string()))?
         {
-            Event::Start(e) if e.local_name().as_ref() == "Relationships" && !inside => {
-                inside = true
+            Event::Start(e) if e.local_name().as_ref() == "Relationships" => {
+                if stage != 0 {
+                    return Err(bad("it has a second list of relationships".to_string()));
+                }
+                stage = 1;
             }
-            Event::End(e) if e.local_name().as_ref() == "Relationships" && inside => break,
-            Event::Start(e) if inside && e.local_name().as_ref() == "Relationship" => {
-                let (mut id, mut typ, mut target) = (String::new(), String::new(), String::new());
+            Event::End(e) if e.local_name().as_ref() == "Relationships" && stage == 1 => stage = 2,
+            Event::Start(e) if e.local_name().as_ref() == "Relationship" => {
+                if stage != 1 {
+                    return Err(bad("it has a relationship outside its list".to_string()));
+                }
+                let (mut id, mut typ, mut target) = (None, String::new(), None);
                 for a in e.attributes() {
                     let a = a.map_err(|e| bad(e.to_string()))?;
                     let value = a
                         .normalized_value(XmlVersion::Implicit1_0)
                         .map_err(|e| bad(e.to_string()))?
                         .into_owned();
+                    let raw = a.value.as_ref() == value.as_str();
                     match a.key.as_ref() {
-                        "Id" => id = value,
+                        "Id" | "Target" if !raw => {
+                            return Err(bad(format!(
+                                "a relationship's {} is written oddly",
+                                a.key.as_ref()
+                            )))
+                        }
+                        "Id" => id = Some(value),
                         "Type" => typ = value,
-                        "Target" => target = value,
+                        "Target" => target = Some(value),
                         _ => {}
                     }
                 }
-                out.push((id, typ, target));
+                let (Some(id), Some(target)) = (id, target) else {
+                    return Err(bad("a relationship has no Id or no Target".to_string()));
+                };
+                if ids.len() >= MOST_RELATIONSHIPS {
+                    return Err(bad(format!(
+                        "it has more than {MOST_RELATIONSHIPS} relationships"
+                    )));
+                }
+                if !ids.insert(id.clone()) {
+                    return Err(bad(format!("it has two relationships with id \"{id}\"")));
+                }
+                f(id, typ, target);
             }
+            Event::Eof if stage == 2 => return Ok(()),
             Event::Eof => return Err(bad("it ends before its relationships do".to_string())),
             _ => {}
         }
         buf.clear();
     }
-    Ok(out)
 }
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
@@ -457,6 +493,9 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
             continue;
         };
         if !seen_parts.insert(at) {
+            continue;
+        }
+        if !index.contains_key(&rels_name(sheet_part)) {
             continue;
         }
         let targets = rels(&mut zip, sheet_part)
@@ -669,7 +708,32 @@ mod tests {
             ),
             ("xl/workbook.xml", wb.clone()),
         ]);
-        assert_eq!(after, None);
+        assert!(after.unwrap().contains("a relationship outside its list"));
+        // A relationship without an Id, and an Id or Target written with
+        // an entity, which calamine and the editor could read differently.
+        let rels_check = |rel: &str| {
+            check(&[
+                ("xl/workbook.xml", wb.clone()),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    format!("<Relationships>{rel}</Relationships>"),
+                ),
+            ])
+            .unwrap_or_default()
+        };
+        assert!(rels_check(r#"<Relationship Target="worksheets/sheet1.xml"/>"#).contains("no Id"));
+        assert!(
+            rels_check(r#"<Relationship Id="rId1" Target="worksheets/sheet&#49;.xml"/>"#)
+                .contains("Target is written oddly")
+        );
+        assert!(
+            rels_check(r#"<Relationship Id="rId&#49;" Target="worksheets/sheet1.xml"/>"#)
+                .contains("Id is written oddly")
+        );
+        let many: String = (0..=MOST_RELATIONSHIPS)
+            .map(|i| format!(r#"<Relationship Id="r{i}" Target="a"/>"#))
+            .collect();
+        assert!(rels_check(&many).contains("more than 100000 relationships"));
         let twice = check(&[
             ("xl/workbook.xml", wb.clone()),
             ("XL/workbook.xml", wb.clone()),
@@ -704,6 +768,11 @@ mod tests {
             ""
         );
         assert!(tag(r#"<sheet r:id="rId1"/>"#).contains("has no name"));
+        assert!(tag(r#"<sheet name="A" r:id="rId1" a:b:id="rId2"/>"#)
+            .contains("attribute named \"a:b:id\""));
+        assert!(
+            tag(r#"<sheet name="A" r:id="rId1" :id="rId2"/>"#).contains("attribute named \":id\"")
+        );
         for bad in [
             r#"<sheet name="A" o:id="rId1"/>"#,
             r#"<sheet name="A" id="rId1"/>"#,
