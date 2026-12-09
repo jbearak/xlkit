@@ -107,7 +107,13 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
         let most = f.compressed_size().min(file_len).saturating_mul(1032) / 5 + 1024;
         // Read up to the `sst` element, as calamine does, however far in
         // it is.
+        // calamine's settings, so the scan fails only where calamine would.
         let mut xml = quick_xml::Reader::from_reader(BufReader::new(f));
+        let config = xml.config_mut();
+        config.check_end_names = false;
+        config.trim_text(false);
+        config.check_comments = false;
+        config.expand_empty_elements = true;
         let mut buf = Vec::new();
         loop {
             match xml.read_event_into(&mut buf) {
@@ -131,7 +137,8 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
                     }
                     break;
                 }
-                Ok(Event::Eof) | Err(_) => break,
+                Ok(Event::Eof) => break,
+                Err(e) => return Err(Failure::Corrupt(format!("its shared strings: {e}"))),
                 _ => {}
             }
             buf.clear();
@@ -312,7 +319,7 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
     let nrow = (r1 - r0) as usize + 1;
     let ncol = (c1 - c0) as usize + 1;
     let n = nrow as u64 * ncol as u64;
-    if too_sparse(n, cells.len() as u64) {
+    if too_sparse(n, distinct(&cells, n)) {
         return Err(Failure::Corrupt(format!(
             "sheet \"{sheet}\" spans {}, {n} cells, but only {} of them hold anything",
             crate::splice::range_ref([r0, c0, r1, c1]),
@@ -337,6 +344,18 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
         grid.texts[i] = text;
     }
     Ok(grid)
+}
+
+/// How many of the cells have positions of their own, counted only when
+/// `area` is large enough for it to matter: a file can repeat a cell.
+fn distinct(cells: &[((u32, u32), Converted)], area: u64) -> u64 {
+    if area <= 10_000_000 {
+        return cells.len() as u64;
+    }
+    let mut pos: Vec<(u32, u32)> = cells.iter().map(|c| c.0).collect();
+    pos.sort_unstable();
+    pos.dedup();
+    pos.len() as u64
 }
 
 /// Whether a sheet's used cells, `area` of them from its first filled
