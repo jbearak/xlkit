@@ -100,14 +100,33 @@ check_limits <- function(r, range, call) {
 # Where a table or defined name points: list(sheet, r1, c1, r2, c2).
 # Sheets can each have a name of their own with the same spelling. As in
 # Excel, the one belonging to sheet position `want` is taken, if there is
-# one, and otherwise the workbook's.
-resolve_name <- function(name, path, call, want = NULL) {
-  names <- workbook_names(path, call)
+# one, and otherwise the workbook's; with neither, it is an error.
+resolve_name <- function(name, path, call, want = NULL, seen = NULL) {
+  if (is.null(seen)) {
+    names <- workbook_names(path, call)
+  } else {
+    # read_sheets() reads the names once for all its sheets.
+    if (is.null(seen$names)) seen$names <- workbook_names(path, call)
+    names <- seen$names
+  }
   hit <- which(tolower(names$name) == tolower(name))
-  if (length(hit) > 1) {
+  if (length(hit)) {
     own <- if (!is.null(want)) hit[names$scope[hit] == want - 1L] else integer()
     global <- hit[names$scope[hit] == -1L]
-    hit <- if (length(own)) own else if (length(global)) global else hit
+    if (!length(own) && !length(global)) {
+      # Each belongs to another sheet, so none is the one Excel would use
+      # on this sheet.
+      tabs <- workbook_info(path, call)$names
+      at <- unique(names$scope[hit] + 1L)
+      sheets <- ifelse(at <= length(tabs), dquote(tabs[pmin(at, length(tabs))]), at)
+      on <- if (is.null(want)) "" else paste0(", not to sheet ", dquote(tabs[[want]]))
+      rlang::abort(c(
+        paste0("The defined name ", dquote(name), " belongs to ", if (length(sheets) == 1) "sheet " else "sheets ",
+               and_list(sheets), on, "."),
+        i = paste0("Give the sheet whose name to read, such as `sheet = ", sheets[[1]], "`.")
+      ), call = call)
+    }
+    hit <- if (length(own)) own else global
   }
   if (length(hit) == 0) {
     msg <- paste0(basename(path), " has no Excel table or defined name ", dquote(name), ".")
@@ -164,7 +183,7 @@ range_text <- function(r1, c1, r2, c2) paste0(cell_ref(r1, c1), ":", cell_ref(r2
 
 # The rectangle to read: c(r1, c1, r2, c2), from the parsed range, the
 # header rows and the sheet's cells. Returns NULL for nothing to read.
-resolve_rect <- function(g, r, header, sheet, call) {
+resolve_rect <- function(g, r, header, sheet, call, seen = NULL) {
   top <- if (is.numeric(header)) min(header) else NA
   where <- if (g$nrow == 0) {
     paste0("sheet ", dquote(sheet), ", which is empty")
@@ -222,7 +241,7 @@ resolve_rect <- function(g, r, header, sheet, call) {
     }
     rect[[1]] <- top
   }
-  if (isTRUE(r$named)) too_sparse(rect, g, r$text, call)
+  if (isTRUE(r$named)) too_sparse(rect, g, r$text, call, seen)
   rect
 }
 
@@ -230,17 +249,32 @@ resolve_rect <- function(g, r, header, sheet, call) {
 # is far larger than the cells it holds, as the reader refuses a sheet
 # (too_sparse() in src/rust/src/read.rs): past ten million cells, at
 # least one in sixteen must hold something. A small file could otherwise
-# make R set aside room for billions of empty cells.
-too_sparse <- function(rect, g, name, call) {
+# make R set aside room for billions of empty cells. In read_sheets(),
+# `seen` keeps the cells the names of the sheets read so far cover and
+# hold, and the rule applies to them together, as the reader applies it
+# to the sheets: each of many sheets could have a name just small enough
+# to pass alone.
+too_sparse <- function(rect, g, name, call, seen = NULL) {
   area <- (rect[[3]] - rect[[1]] + 1) * (rect[[4]] - rect[[2]] + 1)
   filled <- sum(g$kind != 0L)
+  count <- function(x) format(x, big.mark = ",", scientific = FALSE)
   if (area > 1e7 && area > 16 * filled) {
     rlang::abort(paste0(
       dquote(name), " covers ", range_text(rect[[1]], rect[[2]], rect[[3]], rect[[4]]), ", ",
-      format(area, big.mark = ",", scientific = FALSE), " cells, but only ",
-      format(filled, big.mark = ",", scientific = FALSE), " cells of its sheet hold anything."
+      count(area), " cells, but only ", count(filled), " cells of its sheet hold anything."
     ), call = call)
   }
+  if (is.null(seen)) return(invisible())
+  area <- area + if (is.null(seen$named_area)) 0 else seen$named_area
+  filled <- filled + if (is.null(seen$named_filled)) 0 else seen$named_filled
+  if (area > 1e7 && area > 16 * filled) {
+    rlang::abort(paste0(
+      dquote(name), " on the sheets up to this one covers ", count(area),
+      " cells, but only ", count(filled), " cells of those sheets hold anything."
+    ), call = call)
+  }
+  seen$named_area <- area
+  seen$named_filled <- filled
 }
 
 # The error for header rows below the last row with data in `where`,

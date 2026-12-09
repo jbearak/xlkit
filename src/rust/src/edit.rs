@@ -295,14 +295,34 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     get_attr(b, 0, b.len(), name)
 }
 
-/// The relationship id on a `<sheet>` tag (`r:id`, whatever its prefix).
-fn rel_id(tag: &str) -> Option<String> {
-    if let Some(v) = attr(tag, "r:id") {
-        return Some(v);
-    }
-    let i = tag.find(":id=")?;
-    let start = tag[..i].rfind([' ', '\t', '\n', '\r'])? + 1;
-    attr(tag, &tag[start..i + 3])
+/// The relationship id on a `<sheet>` tag: an `id` whose prefix the tag,
+/// or a tag around it in `outer`, declares as the relationships
+/// namespace, however the attribute is spaced.
+fn rel_id(tag: &str, outer: &[String]) -> Option<String> {
+    const RELS: [&str; 2] = [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships",
+    ];
+    let mut reader = quick_xml::Reader::from_str(tag);
+    let keys: Vec<String> = match reader.read_event() {
+        Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => e
+            .attributes()
+            .flatten()
+            .filter(|a| a.key.prefix().is_some() && a.key.local_name().as_ref() == "id")
+            .map(|a| a.key.as_ref().to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.into_iter().find_map(|key| {
+        let prefix = &key[..key.find(':')?];
+        let decl = format!("xmlns:{prefix}");
+        let ns = std::iter::once(tag)
+            .chain(outer.iter().map(|t| t.as_str()))
+            .find_map(|t| attr(t, &decl))?;
+        RELS.contains(&ns.as_str())
+            .then(|| attr(tag, &key))
+            .flatten()
+    })
 }
 
 struct SheetEntry {
@@ -312,19 +332,33 @@ struct SheetEntry {
     qname: Vec<u8>,
 }
 
-fn sheets(wb: &[u8]) -> Vec<SheetEntry> {
-    live_elements(wb, b"sheet")
-        .into_iter()
-        .filter_map(|(q, s)| {
-            let tag = tag_text(wb, &s);
-            Some(SheetEntry {
-                name: attr(&tag, "name")?,
-                rid: rel_id(&tag)?,
-                span: s,
-                qname: q,
-            })
-        })
-        .collect()
+/// The workbook's sheets. A sheet whose part cannot be found from its tag
+/// is an error rather than left out: an edit to it would otherwise add a
+/// second sheet of the same name.
+fn sheets(wb: &[u8]) -> Result<Vec<SheetEntry>, Failure> {
+    // The tags whose namespace declarations a sheet's tag inherits.
+    let outer: Vec<String> = [&b"sheets"[..], b"workbook"]
+        .iter()
+        .filter_map(|local| live_elements(wb, local).into_iter().next())
+        .map(|(_, s)| tag_text(wb, &s))
+        .collect();
+    let mut out = Vec::new();
+    for (q, s) in live_elements(wb, b"sheet") {
+        let tag = tag_text(wb, &s);
+        let Some(name) = attr(&tag, "name") else {
+            continue;
+        };
+        let rid = rel_id(&tag, &outer).ok_or_else(|| {
+            Failure::Corrupt(format!("sheet \"{name}\" does not say which part holds it"))
+        })?;
+        out.push(SheetEntry {
+            name,
+            rid,
+            span: s,
+            qname: q,
+        });
+    }
+    Ok(out)
 }
 
 /// The namespace prefix (with its colon) of a qualified name.
@@ -902,7 +936,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     let wb_rels = pkg.read(&wb_rels_part)?.unwrap_or_default();
     let wb_dir = dir_of(&wb_part).to_string();
     let rel_list = rels(&wb_rels, &wb_dir);
-    let sheet_list = sheets(&wb);
+    let sheet_list = sheets(&wb)?;
     let target = sheet_list
         .iter()
         .position(|s| same_name(&s.name, plan.sheet));
@@ -1645,6 +1679,39 @@ fn write_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relationship_id_needs_the_relationships_namespace() {
+        let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let outer = vec![format!(
+            r#"<workbook xmlns:rel="{rels}" xmlns:o="urn:other">"#
+        )];
+        assert_eq!(
+            rel_id(r#"<sheet name="Births" rel:id = "rId1"/>"#, &outer).as_deref(),
+            Some("rId1")
+        );
+        assert_eq!(
+            rel_id(
+                r#"<sheet name="Births" o:id="rId2" rel:id="rId1"/>"#,
+                &outer
+            )
+            .as_deref(),
+            Some("rId1")
+        );
+        assert_eq!(
+            rel_id(r#"<sheet name="Births" o:id="rId2"/>"#, &outer),
+            None
+        );
+        assert_eq!(
+            rel_id(r#"<sheet name="Births" x:id="rId2"/>"#, &outer),
+            None
+        );
+        let foreign = vec![r#"<workbook xmlns:r="urn:other">"#.to_string()];
+        assert_eq!(
+            rel_id(r#"<sheet name="Births" r:id="rId2"/>"#, &foreign),
+            None
+        );
+    }
 
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 

@@ -15,6 +15,14 @@ error with rlang, after Rust has returned and freed what it held. If R
 fails while C copies a result (out of memory), an external pointer's
 finalizer frees the Rust buffers.
 
+Rust keeps no state between calls, with one exception: `read_sheets()`
+asks Rust to keep the workbook it reads open (`xl_hold`) and releases it
+when it returns, even on an error. Opening a workbook checks every part
+and reads its shared strings and styles, and doing that once per sheet
+made a workbook of thousands of small sheets take time that grows with
+the square of their number. A read of another file, or of the same file
+after its size or time of change moved, opens that file as usual.
+
 ## Considered options
 
 - **dtaparser's bridge**, where Rust fills R vectors through shims that

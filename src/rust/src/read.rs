@@ -73,15 +73,123 @@ fn failure(e: XlsxError) -> Failure {
     }
 }
 
-pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
+/// An open, checked workbook, with what reading its sheets costs.
+pub struct Book {
+    pub wb: Xlsx<BufReader<File>>,
+    /// The most bytes one copy of the cell formats can take (see
+    /// `check_styles`), which calamine copies for each sheet it reads.
+    style_bytes: u64,
+    /// The bytes of cell formats copied so far for this workbook.
+    copied: u64,
+}
+
+/// The most bytes of cell formats, as `check_styles` counts them, that
+/// the sheets read from one open workbook may copy together. The count
+/// takes each format to be as long as the longest, so copying this much
+/// takes about a second; a workbook Excel made counts a few hundred
+/// kilobytes for each sheet, and at most about 25 MiB.
+const STYLE_COPY_BUDGET: u64 = 16 << 30;
+
+impl Book {
+    /// Count one copy of the cell formats, for reading a sheet. A small
+    /// file of many sheets, with cell formats near `STYLE_BUDGET`, would
+    /// otherwise copy them again for each sheet in one `read_sheets()`.
+    fn charge_styles(&mut self) -> Result<(), Failure> {
+        self.copied = self.copied.saturating_add(self.style_bytes);
+        if self.copied > STYLE_COPY_BUDGET.max(self.style_bytes) {
+            return Err(Failure::Corrupt(format!(
+                "its sheets would copy more than {STYLE_COPY_BUDGET} bytes of cell formats to read"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub fn open(path: &str) -> Result<Book, Failure> {
     use std::io::{Seek, SeekFrom};
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
     let mut reader = BufReader::new(file);
-    check_shared_strings(&mut reader)?;
+    let style_bytes = check_shared_strings(&mut reader)?;
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| Failure::Io(e.to_string()))?;
-    Xlsx::new(reader).map_err(failure)
+    Ok(Book {
+        wb: Xlsx::new(reader).map_err(failure)?,
+        style_bytes,
+        copied: 0,
+    })
+}
+
+/// A file's size and time of last change, to tell whether the file
+/// held open is still the one at its path.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &str) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+struct Held {
+    path: String,
+    stamp: Stamp,
+    wb: Book,
+}
+
+thread_local! {
+    /// The workbook `read_sheets()` reads from, opened and checked once
+    /// for the whole call (`hold()`). Opening checks every part and
+    /// reads the shared strings and styles, so opening it again for
+    /// each of thousands of sheets would take time that grows with the
+    /// square of their number. R calls in from one thread only.
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Open and check the workbook at `path` once and keep it until
+/// `release()`, for the calls in between to share.
+pub fn hold(path: &str) -> Result<(), Failure> {
+    release();
+    let stamp = stamp(path).ok_or_else(|| Failure::Io(format!("{path} cannot be read")))?;
+    let wb = open(path)?;
+    HELD.with(|h| {
+        *h.borrow_mut() = Some(Held {
+            path: path.to_string(),
+            stamp,
+            wb,
+        })
+    });
+    Ok(())
+}
+
+pub fn release() {
+    HELD.with(|h| h.borrow_mut().take());
+}
+
+/// Run `f` on the workbook at `path`: the one held open, if it is that
+/// file unchanged, or else one opened (and checked) for this call.
+fn with_workbook<T>(
+    path: &str,
+    f: impl FnOnce(&mut Book) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let now = stamp(path);
+    let held = HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.take() {
+            Some(held) if held.path == path && Some(held.stamp) == now => Some(held),
+            other => {
+                *h = other;
+                None
+            }
+        }
+    });
+    match held {
+        Some(mut held) => {
+            // Taken out while `f` runs, so a panic in `f` drops it.
+            let out = f(&mut held.wb);
+            HELD.with(|h| *h.borrow_mut() = Some(held));
+            out
+        }
+        None => f(&mut open(path)?),
+    }
 }
 
 /// Refuse a shared-strings part that claims more strings than it could
@@ -90,11 +198,11 @@ pub fn open(path: &str) -> Result<Xlsx<BufReader<File>>, Failure> {
 /// session. Each string takes at least five bytes (`<si/>`), and deflate
 /// expands a byte at most 1032-fold, which bounds the count by the part's
 /// compressed size, and that by the file's.
-fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
+fn check_shared_strings(reader: &mut BufReader<File>) -> Result<u64, Failure> {
     use quick_xml::events::Event;
     let file_len = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
     let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
-        return Ok(()); // calamine says why
+        return Ok(0); // calamine says why
     };
     check_inflation(&mut zip, file_len)?;
     for i in 0..zip.len() {
@@ -143,7 +251,9 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
             )));
         }
     }
-    check_styles(&mut zip)
+    let style_bytes = check_styles(&mut zip)?;
+    crate::package::check_sheets(&mut zip)?;
+    Ok(style_bytes)
 }
 
 /// Whether zip entry `i` unzips to at least `n` bytes, reading no more
@@ -173,9 +283,11 @@ const STYLE_BUDGET: u64 = 256 << 20;
 /// keeps at most 64,000 cell formats, number formats of at most 255
 /// characters and font names of at most 31, so a workbook Excel made
 /// needs a small part of the budget.
+/// Returns the most bytes the cell formats of any of them can take.
 fn check_styles<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
-) -> Result<(), Failure> {
+) -> Result<u64, Failure> {
+    let mut most = 0u64;
     use quick_xml::events::Event;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
@@ -215,8 +327,9 @@ fn check_styles<R: std::io::Read + std::io::Seek>(
                 "its cell formats would take more than {STYLE_BUDGET} bytes to read"
             )));
         }
+        most = most.max(xfs * each);
     }
-    Ok(())
+    Ok(most)
 }
 
 /// The most bytes a part of `compressed` bytes may unzip to: 256 MiB, or
@@ -311,9 +424,12 @@ pub struct Info {
 }
 
 pub fn info(path: &str) -> Result<Info, Failure> {
-    let wb = open(path)?;
+    with_workbook(path, |b| Ok(info_of(&b.wb)))
+}
+
+fn info_of(wb: &Xlsx<BufReader<File>>) -> Info {
     let meta = wb.sheets_metadata();
-    Ok(Info {
+    Info {
         names: meta.iter().map(|s| s.name.clone()).collect(),
         types: meta
             .iter()
@@ -324,7 +440,7 @@ pub fn info(path: &str) -> Result<Info, Failure> {
             })
             .collect(),
         is_1904: wb.has_1904_epoch(),
-    })
+    }
 }
 
 /// A named range: a defined name or an Excel table, with its sheet and
@@ -343,13 +459,12 @@ pub struct Named {
 }
 
 pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
-    let wb = open(path)?;
-    let defined = wb.defined_names();
+    let defined = with_workbook(path, |b| Ok(b.wb.defined_names().to_vec()))?;
     // Each name's sheet, when the workbook's own list lines up with
     // calamine's; otherwise every name counts as the workbook's.
     let scopes = crate::package::defined_name_scopes(path)?;
     let aligned =
-        scopes.len() == defined.len() && scopes.iter().zip(defined).all(|((a, _), (b, _))| a == b);
+        scopes.len() == defined.len() && scopes.iter().zip(&defined).all(|((a, _), (b, _))| a == b);
     let mut out: Vec<Named> = defined
         .iter()
         .enumerate()
@@ -415,8 +530,12 @@ pub struct Grid {
 /// same allowance: a workbook of many sheets, each just sparse enough to
 /// pass on its own, would otherwise take time and memory without bound.
 pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
-    let mut wb = open(path)?;
-    let meta = wb
+    with_workbook(path, |b| read_sheet_of(b, sheet, before))
+}
+
+fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
+    let meta = book
+        .wb
         .sheets_metadata()
         .iter()
         .find(|s| s.name == sheet)
@@ -425,6 +544,8 @@ pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64)) -> Result<Grid, F
     if meta != SheetType::WorkSheet {
         return Err(Failure::NotWorksheet(sheet.to_string()));
     }
+    book.charge_styles()?;
+    let wb = &mut book.wb;
     let is_1904 = wb.has_1904_epoch();
     let styles = wb.worksheet_style(sheet).map_err(failure)?;
     let merged = wb.merge_cells_by_sheet_name(sheet).map_err(failure)?;

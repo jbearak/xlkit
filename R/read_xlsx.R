@@ -89,7 +89,7 @@ read_xlsx <- function(path, sheet = 1, range = NULL, header = TRUE, names = "uni
 # read_xlsx() for one sheet; `context` names the sheet in messages when
 # read_sheets() reads several.
 read_one <- function(path, sheet, range, header, names, types, na, dates, call, context = NULL, seen = NULL) {
-  full <- check_xlsx(path, call)
+  full <- if (!is.null(seen$full)) seen$full else check_xlsx(path, call)
   header <- check_header(header, call)
   names <- check_names_arg(names, call)
   if (!is.character(na) || anyNA(na)) {
@@ -97,7 +97,7 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
   }
   if (!rlang::is_bool(dates)) rlang::abort("`dates` must be TRUE or FALSE.", call = call)
   file <- basename(path)
-  info <- workbook_info(full, call)
+  info <- if (!is.null(seen$info)) seen$info else workbook_info(full, call)
 
   r <- NULL
   if (!is.null(range)) {
@@ -109,7 +109,7 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
         as.integer(sheet)
       }
       if (identical(want, NA_integer_)) want <- NULL
-      r <- resolve_name(r$name, full, call, want)
+      r <- resolve_name(r$name, full, call, want, seen)
     }
     # An Excel table made without a header row has none to read.
     if (identical(r$table_header_rows, 0L) && isTRUE(header)) header <- FALSE
@@ -119,9 +119,24 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
       sheet <- if (is.na(i)) r$sheet else info$names[[i]]
     }
   }
+  asked <- sheet
   sheet_name <- resolve_sheet(sheet, info, file, call)
+  if (!is.null(seen)) {
+    # read_sheets() reads each sheet once. A range that names another
+    # sheet could otherwise have thousands of sheets each read one large
+    # sheet again.
+    at <- match(sheet_name, info$names)
+    if (!is.null(r$sheet) && isTRUE(seen$read[at])) {
+      rlang::abort(c(
+        paste0("`range = ", dquote(range), "` on sheet ", dquote(asked), " reads sheet ", dquote(sheet_name),
+               ", which `read_sheets()` has read already."),
+        i = paste0("Read it once with `read_xlsx(path, sheet = ", dquote(asked), ", range = ", dquote(range), ")`.")
+      ), call = call)
+    }
+    seen$read[at] <- TRUE
+  }
   g <- read_grid(full, sheet_name, call, seen)
-  rect <- resolve_rect(g, r, header, sheet_name, call)
+  rect <- resolve_rect(g, r, header, sheet_name, call, seen)
   if (is.null(rect)) return(with_problems(tibble::tibble(), empty_problems()))
 
   cols <- seq(rect[[2]], rect[[4]])
@@ -275,18 +290,33 @@ header_text <- function(g, rows, cols) {
       cell_text(column_cells(g, row, col), g$is_1904)
     }, character(1))
     t[is.na(t)] <- ""
-    for (k in seq_len(nrow(g$merged))) {
-      m <- g$merged[k, ]
-      if (m[["r1"]] != row || m[["c2"]] == m[["c1"]]) next
-      top_left <- cell_text(column_cells(g, row, m[["c1"]]), g$is_1904)
+    m <- header_merges(g$merged, row, cols)
+    for (k in seq_len(nrow(m))) {
+      top_left <- cell_text(column_cells(g, row, m[k, 1]), g$is_1904)
       if (is.na(top_left)) next
-      fill <- cols > m[["c1"]] & cols <= m[["c2"]]
+      # `cols` is consecutive columns, so the range is filled by position.
+      fill <- seq(max(m[k, 1] + 1, cols[[1]]), min(m[k, 2], cols[[length(cols)]])) - cols[[1]] + 1
       t[fill] <- top_left
     }
     gsub("\\s+", " ", trimws(t))
   }, character(length(cols)))
   parts <- matrix(parts, nrow = length(cols))
   apply(parts, 1, function(p) paste(p[nzchar(p)], collapse = " "))
+}
+
+# The merged ranges that start on header row `row` and span more than one
+# of `cols`, as their first and last columns. Excel's merged ranges never
+# overlap, but a file can list millions that do, or the same one over and
+# over; each is filled in once, and a range that overlaps one before it
+# is left out, so the work is bounded by the number of columns.
+header_merges <- function(merged, row, cols) {
+  on_row <- merged[, "r1"] == row & merged[, "c2"] > merged[, "c1"] &
+    merged[, "c2"] >= min(cols) & merged[, "c1"] < max(cols)
+  m <- merged[on_row, c("c1", "c2"), drop = FALSE]
+  if (nrow(m) < 2) return(m)
+  m <- m[order(m[, 1], m[, 2]), , drop = FALSE]
+  keep <- c(TRUE, m[-1, 1] > cummax(m[, 2])[-nrow(m)])
+  m[keep, , drop = FALSE]
 }
 
 # A first row that looks like a title: text in one cell, while the rows

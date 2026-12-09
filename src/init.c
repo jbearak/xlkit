@@ -79,6 +79,7 @@ typedef struct {
 
 XlResult xl_info(const char *path);
 XlResult xl_names(const char *path);
+XlResult xl_hold(const char *path);
 XlResult xl_read(const char *path, const char *sheet, const char *before);
 XlResult xl_create_new(const char *from, const char *to);
 XlResult xl_write(const char *path, const XlPlan *plan);
@@ -177,6 +178,15 @@ static SEXP C_xl_info(SEXP path) {
   XlResult *slot;
   SEXP ptr = PROTECT(new_owner(&slot));
   own(ptr, slot, xl_info(p));
+  SEXP out = to_r(ptr);
+  UNPROTECT(1);
+  return out;
+}
+static SEXP C_xl_hold(SEXP path) {
+  const char *p = utf8(path, "path");
+  XlResult *slot;
+  SEXP ptr = PROTECT(new_owner(&slot));
+  own(ptr, slot, xl_hold(p));
   SEXP out = to_r(ptr);
   UNPROTECT(1);
   return out;
@@ -313,6 +323,7 @@ static SEXP C_xl_edit(SEXP src, SEXP dst, SEXP plan) {
 static const R_CallMethodDef calls[] = {
   {"C_xl_info", (DL_FUNC) &C_xl_info, 1},
   {"C_xl_names", (DL_FUNC) &C_xl_names, 1},
+  {"C_xl_hold", (DL_FUNC) &C_xl_hold, 1},
   {"C_xl_read", (DL_FUNC) &C_xl_read, 3},
   {"C_xl_write", (DL_FUNC) &C_xl_write, 2},
   {"C_xl_create_new", (DL_FUNC) &C_xl_create_new, 2},

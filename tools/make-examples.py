@@ -853,6 +853,100 @@ def hostile():
     with open(path, "wb") as f:
         f.write(b)
 
+    # A sheet whose relationship id is written with another prefix and
+    # spaces around its `=`, as XML allows.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Births"
+    ws.append(["year", "births"])
+    ws.append([2023, 105])
+
+    def spaced_id(name, data):
+        if name == "xl/workbook.xml":
+            data, n = re.subn(rb'(<sheet [^>]*?)r:id="rId1"', rb'\g<1>rel:id = "rId1" xmlns:rel="http://'
+                              rb'schemas.openxmlformats.org/officeDocument/2006/relationships"', data)
+            assert n == 1
+        return data
+
+    save(wb, os.path.join(FIXTURES, "spaced-id.xlsx"), spaced_id)
+
+    # A sheet whose tag does not say which part holds it.
+    def no_id(name, data):
+        if name == "xl/workbook.xml":
+            data, n = re.subn(rb'(<sheet [^>]*?) r:id="rId1"', rb"\g<1>", data)
+            assert n == 1
+        return data
+
+    save(wb, os.path.join(FIXTURES, "no-id.xlsx"), no_id)
+
+    # Two sheets, each with births at two corners and its own name for a
+    # block of about five million cells around them: each block passes
+    # alone, but not together.
+    wb = openpyxl.Workbook()
+    for k in range(2):
+        ws = wb.active if k == 0 else wb.create_sheet()
+        ws.title = f"Births {2023 + k}"
+        ws["A1"] = 105 + k
+        ws["B2"] = 98 + k
+        ws.defined_names.add(DefinedName("Block", attr_text=f"'{ws.title}'!$A$1:$CV$51000"))
+    save(wb, os.path.join(FIXTURES, "sparse-names.xlsx"))
+
+    # A header row with one merged range listed 200,000 times, and others
+    # that overlap it, which Excel never writes.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Births"
+    ws.append(["Births", None, None, "year"])
+    ws.append([105, 98, 101, 2023])
+    merges = [b'<mergeCell ref="A1:B1"/>'] * 200000 + [b'<mergeCell ref="A1:C1"/>', b'<mergeCell ref="B1:C1"/>']
+
+    def repeated_merges(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            cells = b'<mergeCells count="%d">' % len(merges) + b"".join(merges) + b"</mergeCells>"
+            data = data.replace(b"</sheetData>", b"</sheetData>" + cells)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "repeated-merges.xlsx"), repeated_merges)
+
+    # 3,000 sheets that are all one sheet part, which holds one births count.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S1"
+    ws["A1"] = 105
+    n = 3000
+
+    def many_sheets(name, data):
+        if name == "xl/workbook.xml":
+            one = re.search(rb'<sheet [^>]*/>', data).group(0)
+            assert b'name="S1"' in one and b'sheetId="1"' in one and b'r:id="rId1"' in one
+            all_ = b"".join(
+                one.replace(b'name="S1"', b'name="S%d"' % k).replace(b'sheetId="1"', b'sheetId="%d"' % k)
+                .replace(b'r:id="rId1"', b'r:id="rIdS%d"' % k)
+                for k in range(1, n + 1))
+            data = data.replace(one, all_)
+        elif name == "xl/_rels/workbook.xml.rels":
+            rel = (b'<Relationship Id="rIdS%d" Type="http://schemas.openxmlformats.org/officeDocument/'
+                   b'2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>')
+            data = data.replace(b"</Relationships>", b"".join(rel % k for k in range(1, n + 1))
+                                + b"</Relationships>")
+        return data
+
+    save(wb, os.path.join(FIXTURES, "shared-part.xlsx"), many_sheets)
+
+    # Two sheets with one name, in different cases.
+    wb = openpyxl.Workbook()
+    wb.active.title = "Births"
+    wb.active["A1"] = 105
+    wb.create_sheet("Deaths")["A1"] = 40
+
+    def same_name(name, data):
+        if name == "xl/workbook.xml":
+            assert b'name="Deaths"' in data
+            data = data.replace(b'name="Deaths"', b'name="BIRTHS"')
+        return data
+
+    save(wb, os.path.join(FIXTURES, "same-name.xlsx"), same_name)
+
 
 def scoped_names():
     """Births by year on two sheets, each with its own name LocalBlock for
@@ -873,6 +967,12 @@ def scoped_names():
     wb.defined_names["FirstYear"] = DefinedName("FirstYear", attr_text="B!$A$2")
     # Excel matches sheet names in either case.
     wb.defined_names["LowerB"] = DefinedName("LowerB", attr_text="b!$A$1:$B$3")
+    # A name only A has.
+    a.defined_names.add(DefinedName("OnlyA", attr_text="A!$A$1:$B$2"))
+    # A sheet with no name of its own.
+    c = wb.create_sheet("C")
+    c.append(["year", "births"])
+    c.append([2025, 99])
     save(wb, os.path.join(FIXTURES, "scoped-names.xlsx"))
 
 
