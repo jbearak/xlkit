@@ -20,6 +20,7 @@
 
 use memchr::memmem;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 const MAX_ROWS: u64 = 1_048_576;
 const MAX_COLS: u64 = 16_384;
@@ -576,6 +577,17 @@ pub(crate) fn encode_cell_text(s: &str) -> String {
             || c == '\u{FFFE}'
             || c == '\u{FFFF}'
         {
+            // `_xHHHH` just before would read as an escape ending in this
+            // one's `_`, so its underscore is escaped as a literal run's is.
+            let o = out.as_bytes();
+            let n = o.len();
+            if n >= 6
+                && o[n - 6] == b'_'
+                && o[n - 5] == b'x'
+                && o[n - 4..].iter().all(u8::is_ascii_hexdigit)
+            {
+                out.insert_str(n - 6, "_x005F");
+            }
             out.push_str(&format!("_x{:04X}_", c as u32));
         } else {
             out.push(c);
@@ -856,7 +868,9 @@ fn declarations(tag: &str) -> Declarations {
 
 struct Frame {
     qname: String,
-    default: String,
+    /// Shared with the elements inside, so deep nesting under a long
+    /// namespace name does not copy it once per element.
+    default: Rc<str>,
     bindings: Vec<(String, String)>,
     worksheet: bool,
     in_sheet_data: bool,
@@ -868,20 +882,20 @@ struct Frame {
 /// The namespaces each prefix is bound to by the open elements, innermost
 /// last. Looking a prefix up here, rather than walking the open elements,
 /// keeps deeply nested markup linear.
-type Scopes = HashMap<String, Vec<String>>;
+type Scopes = HashMap<String, Vec<Rc<str>>>;
 
-fn resolve_prefix(scopes: &Scopes, own: &[(String, String)], prefix: &str) -> String {
+fn resolve_prefix(scopes: &Scopes, own: &[(String, String)], prefix: &str) -> Rc<str> {
     if let Some((_, ns)) = own.iter().rev().find(|(p, _)| p == prefix) {
-        return ns.clone();
+        return Rc::from(ns.as_str());
     }
     if let Some(ns) = scopes.get(prefix).and_then(|v| v.last()) {
         return ns.clone();
     }
-    if prefix == "xml" {
-        "http://www.w3.org/XML/1998/namespace".into()
+    Rc::from(if prefix == "xml" {
+        "http://www.w3.org/XML/1998/namespace"
     } else {
-        String::new()
-    }
+        ""
+    })
 }
 
 fn is_sml(ns: &str) -> bool {
@@ -951,7 +965,7 @@ pub fn structure(xml: &[u8]) -> Structure {
     let mut pos = 0;
     let mut saw_root = false;
     let mut saw_sheet_data = false;
-    let mut ws_ns = SPREADSHEETML_NS.to_string();
+    let mut ws_ns: Rc<str> = Rc::from(SPREADSHEETML_NS);
     let mut out = Structure {
         sheet_data: None,
         sheet_data_name: b"sheetData".to_vec(),
@@ -1029,13 +1043,12 @@ pub fn structure(xml: &[u8]) -> Structure {
         let parent_default = stack.last().map(|f| f.default.clone());
         let worksheet = !saw_root && local == "worksheet";
         let implicit = worksheet && prefix.is_none() && decl.default.is_none();
-        let default = decl.default.clone().or(parent_default).unwrap_or_else(|| {
-            if implicit {
-                SPREADSHEETML_NS.into()
-            } else {
-                String::new()
-            }
-        });
+        let default: Rc<str> = decl
+            .default
+            .as_deref()
+            .map(Rc::from)
+            .or(parent_default)
+            .unwrap_or_else(|| Rc::from(if implicit { SPREADSHEETML_NS } else { "" }));
         let ns = match &prefix {
             None => default.clone(),
             Some(p) => resolve_prefix(&scopes, &decl.bindings, p),
@@ -1044,7 +1057,7 @@ pub fn structure(xml: &[u8]) -> Structure {
         let authoritative =
             !saw_sheet_data && direct && local == "sheetData" && (prefix.is_none() || is_sml(&ns));
         let in_sheet_data = authoritative || stack.last().is_some_and(|f| f.in_sheet_data);
-        let exact_ac = local == "AlternateContent" && ns == MC_NS;
+        let exact_ac = local == "AlternateContent" && &*ns == MC_NS;
         let mc_alternate = direct && exact_ac;
 
         if out.dimension.is_none() && direct && local == "dimension" && ns == ws_ns {
@@ -1098,7 +1111,10 @@ pub fn structure(xml: &[u8]) -> Structure {
         }
         if !is_self_closing(xml, start, tag_end) {
             for (p, ns) in &decl.bindings {
-                scopes.entry(p.clone()).or_default().push(ns.clone());
+                scopes
+                    .entry(p.clone())
+                    .or_default()
+                    .push(Rc::from(ns.as_str()));
             }
             let mc_alternate = if mc_alternate {
                 Some(start)
@@ -2076,12 +2092,21 @@ mod tests {
         let st = structure(xml.as_bytes());
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         assert!(st.refusal.is_some());
+        // A long namespace name is shared by the elements inside it, not
+        // copied into each: 100,000 copies of 100 KB would be 10 GB.
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><x:c xmlns=\"urn:{}\">{}</sheetData></worksheet>",
+            "n".repeat(100_000),
+            "<x:c>".repeat(100_000)
+        );
+        assert!(structure(xml.as_bytes()).refusal.is_some());
     }
 
     #[test]
     fn cell_text_keeps_escape_like_runs_and_control_characters() {
         assert_eq!(encode_cell_text("pre_x0041_post"), "pre_x005F_x0041_post");
         assert_eq!(encode_cell_text("a\u{1}b"), "a_x0001_b");
+        assert_eq!(encode_cell_text("_x0041\u{1}"), "_x005F_x0041_x0001_");
         assert_eq!(encode_cell_text("_x00_ & _xZZZZ_"), "_x00_ &amp; _xZZZZ_");
         assert_eq!(encode_cell_text("tab\there"), "tab\there");
     }

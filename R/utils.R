@@ -68,7 +68,7 @@ edit_distance <- function(a, b) {
 # The choice closest to `x`, if it is close enough to be a likely typo.
 closest <- function(x, choices) {
   choices <- choices[choices != x]
-  if (length(choices) == 0 || is.na(x) || !nzchar(x)) return(NULL)
+  if (length(choices) == 0 || is.na(x) || !nzchar(x) || nchar(x) > 255) return(NULL)
   same_case <- choices[tolower(choices) == tolower(x)]
   if (length(same_case)) return(same_case[[1]])
   limit <- max(1, min(3, floor(nchar(x) / 3)))
@@ -78,7 +78,7 @@ closest <- function(x, choices) {
   # and a name longer than Excel's longest defined name (255 characters)
   # is offered no guess.
   choices <- choices[!is.na(choices) & abs(nchar(choices) - nchar(x)) <= limit]
-  if (length(choices) == 0 || nchar(x) > 255) return(NULL)
+  if (length(choices) == 0) return(NULL)
   d <- vapply(choices, edit_distance, numeric(1), b = x, USE.NAMES = FALSE)
   if (min(d) > limit) return(NULL)
   choices[[which.min(d)]]

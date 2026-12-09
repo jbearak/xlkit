@@ -81,8 +81,8 @@ test_that("a control character in a sheet name, font or format is refused before
 test_that("an edit keeps text that looks like an escaped character, and control characters", {
   path <- temp_xlsx()
   write_xlsx(data.frame(note = "first"), path)
-  write_cells(path, 1, A3 = "pre_x0041_post", A4 = "a\001b")
-  expect_identical(read_xlsx(path)$note, c("first", "pre_x0041_post", "a\001b"))
+  write_cells(path, 1, A3 = "pre_x0041_post", A4 = "a\001b", A5 = "_x0041\001")
+  expect_identical(read_xlsx(path)$note, c("first", "pre_x0041_post", "a\001b", "_x0041\001"))
 })
 
 test_that("writing through a symbolic link changes the file it points to", {
@@ -98,6 +98,12 @@ test_that("writing through a symbolic link changes the file it points to", {
   write_xlsx(data.frame(births = 105L), link, replace = TRUE)
   expect_identical(Sys.readlink(link), path)
   expect_identical(read_xlsx(path)$births, 105L)
+  # A link, given relative to its folder, to a workbook not made yet.
+  dir <- dirname(link)
+  file.symlink("later.xlsx", file.path(dir, "ahead.xlsx"))
+  write_xlsx(data.frame(births = 120L), file.path(dir, "ahead.xlsx"))
+  expect_identical(Sys.readlink(file.path(dir, "ahead.xlsx")), "later.xlsx")
+  expect_identical(read_xlsx(file.path(dir, "later.xlsx"))$births, 120L)
 })
 
 test_that("a guess at a misspelled name skips names of very different length", {

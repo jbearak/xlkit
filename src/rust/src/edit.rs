@@ -186,9 +186,11 @@ struct Package {
 impl Package {
     fn open(path: &str) -> Result<Package, Failure> {
         let f = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let mut zip =
             ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
-        crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
+        crate::read::check_inflation(&mut zip, file_len)
+            .map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
@@ -567,6 +569,9 @@ fn read_tables(pkg: &mut Package, sheet_part: &str) -> Result<Vec<Table>, Failur
         let Some(rect) = attr(&tag, "ref").and_then(|r| parse_range(&r)) else {
             continue;
         };
+        if rect[0] > rect[2] || rect[1] > rect[3] {
+            continue;
+        }
         let count = |k: &str, d: u32| {
             attr(&tag, k)
                 .and_then(|v| v.trim().parse().ok())
@@ -578,8 +583,9 @@ fn read_tables(pkg: &mut Package, sheet_part: &str) -> Result<Vec<Table>, Failur
                 .or_else(|| attr(&tag, "name"))
                 .unwrap_or_default(),
             rect,
-            header_rows: count("headerRowCount", 1),
-            totals_rows: count("totalsRowCount", 0),
+            // A table has at most one header row and one totals row.
+            header_rows: count("headerRowCount", 1).min(1),
+            totals_rows: count("totalsRowCount", 0).min(1),
             xml,
             new_rect: None,
             new_names: None,
@@ -1143,12 +1149,13 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 let new = t.new_rect.unwrap_or(t.rect);
                 let body = t.rect[0] + t.header_rows;
                 let in_table = one_column && r.rect[1] >= new[1] && r.rect[1] <= new[3];
-                let whole = r.rect[0] == body && r.rect[2] == t.rect[2] - t.totals_rows;
+                let whole =
+                    r.rect[0] == body && r.rect[2] == t.rect[2].saturating_sub(t.totals_rows);
                 if in_table && whole && new[2] != t.rect[2] {
                     let nr = [
                         new[0] + t.header_rows,
                         r.rect[1],
-                        new[2] - t.totals_rows,
+                        new[2].saturating_sub(t.totals_rows),
                         r.rect[1],
                     ];
                     let text = format!("{}!{}", r.sheet_text, abs_range(nr));

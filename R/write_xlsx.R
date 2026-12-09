@@ -139,13 +139,19 @@ write_xlsx <- function(x, path, sheet = "Sheet1", header = "names", values = "la
   invisible(path)
 }
 
-# The file a symbolic link points to, or `full` itself. A workbook is
-# replaced by moving a new file over it, which would replace the link
-# with a file of its own and leave the file it points to as it was.
+# The file a symbolic link points to, or `full` itself, whether or not
+# that file exists yet. A workbook is replaced by moving a new file over
+# it, which would replace the link with a file of its own and leave the
+# file it points to as it was. A relative target is relative to the
+# link's folder. A chain of links is followed up to 40 links deep, as
+# the operating system does.
 follow_link <- function(full) {
-  link <- Sys.readlink(full)
-  if (is.na(link) || !nzchar(link)) return(full)
-  normalizePath(full, mustWork = FALSE)
+  for (i in seq_len(40)) {
+    link <- Sys.readlink(full)
+    if (is.na(link) || !nzchar(link)) return(full)
+    full <- if (grepl("^(/|[A-Za-z]:[/\\\\])", link)) link else file.path(dirname(full), link)
+  }
+  full
 }
 
 check_write_path <- function(path, call) {

@@ -6,7 +6,7 @@
 //! R decides the column types from these.
 
 use crate::format::{classify, Classified, Format, NumberKind};
-use calamine::{Data, Reader, SheetType, Xlsx, XlsxError};
+use calamine::{Data, DataRef, Reader, SheetType, Xlsx, XlsxError};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -96,7 +96,7 @@ fn check_shared_strings(reader: &mut BufReader<File>) -> Result<(), Failure> {
     let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
         return Ok(()); // calamine says why
     };
-    check_inflation(&mut zip)?;
+    check_inflation(&mut zip, file_len)?;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
         let named = f
@@ -152,14 +152,16 @@ pub(crate) fn inflation_limit(compressed: u64) -> u64 {
 /// single part (styles, the workbook, a sheet) that xlkit or calamine
 /// reads whole. A part is unzipped here, and only as far as the limit,
 /// only when its zip entry says it is that large; the zip reader never
-/// gives more than an entry says.
+/// gives more than an entry says. A compressed size is taken as no more
+/// than the file's, `file_len`: the zip reader does not check it.
 pub(crate) fn check_inflation<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
+    file_len: u64,
 ) -> Result<(), Failure> {
     use std::io::Read;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
-        let limit = inflation_limit(f.compressed_size());
+        let limit = inflation_limit(f.compressed_size().min(file_len));
         if f.size() <= limit {
             continue;
         }
@@ -356,41 +358,61 @@ pub fn read_sheet(path: &str, sheet: &str) -> Result<Grid, Failure> {
     let mut ids: HashMap<String, i32> = HashMap::from([(String::new(), 0)]);
     let (mut r0, mut c0, mut r1, mut c1) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut reader = wb.worksheet_cells_reader(sheet).map_err(failure)?;
+    // A shared string's id, by where calamine keeps the string (-1 for
+    // one that is only spaces): a string shown in a million cells is
+    // copied, checked and hashed once, not once per cell.
+    let mut shared: HashMap<(usize, usize), i32> = HashMap::new();
     while let Some(cell) = reader.next_cell().map_err(failure)? {
         let pos = cell.get_position();
-        let value: Data = cell.get_value().clone().into();
-        let converted = convert(
-            &value,
-            |v| {
-                let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
-                match style {
-                    Some(nf) => cache
-                        .entry((nf.format_code.clone(), nf.format_id))
-                        .or_insert_with(|| classify(&nf.format_code, nf.format_id))
-                        .for_value(v),
-                    None => Format {
-                        kind: NumberKind::Number,
-                        pad: 0,
-                    },
-                }
-            },
-            is_1904,
-        );
-        if converted.0 == EMPTY {
-            continue;
-        }
-        let (kind, pad, number, text) = converted;
-        let next = ids.len() as i32;
-        let id = match ids.get(text.as_str()) {
-            Some(&id) => id,
-            None => *ids.entry(text).or_insert(next),
+        let key = match cell.get_value() {
+            DataRef::SharedString(s) => Some((s.as_ptr() as usize, s.len())),
+            _ => None,
         };
-        let converted = (kind, pad, number, id);
+        let known = key.and_then(|k| shared.get(&k).copied());
+        let stored = match known {
+            Some(-1) => continue,
+            Some(id) => (TEXT, 0, f64::NAN, id),
+            None => {
+                let value: Data = cell.get_value().clone().into();
+                let (kind, pad, number, text) = convert(
+                    &value,
+                    |v| {
+                        let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
+                        match style {
+                            Some(nf) => cache
+                                .entry((nf.format_code.clone(), nf.format_id))
+                                .or_insert_with(|| classify(&nf.format_code, nf.format_id))
+                                .for_value(v),
+                            None => Format {
+                                kind: NumberKind::Number,
+                                pad: 0,
+                            },
+                        }
+                    },
+                    is_1904,
+                );
+                if kind == EMPTY {
+                    if let Some(k) = key {
+                        shared.insert(k, -1);
+                    }
+                    continue;
+                }
+                let next = ids.len() as i32;
+                let id = match ids.get(text.as_str()) {
+                    Some(&id) => id,
+                    None => *ids.entry(text).or_insert(next),
+                };
+                if let Some(k) = key {
+                    shared.insert(k, id);
+                }
+                (kind, pad, number, id)
+            }
+        };
         r0 = r0.min(pos.0);
         c0 = c0.min(pos.1);
         r1 = r1.max(pos.0);
         c1 = c1.max(pos.1);
-        cells.push((pos, converted));
+        cells.push((pos, stored));
     }
     drop(reader);
     if cells.is_empty() {

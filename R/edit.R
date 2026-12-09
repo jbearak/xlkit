@@ -482,8 +482,8 @@ empty_workbook <- function(sheet, full, call) {
                         list(), call)
   tmp <- tempfile(paste0(".", basename(full), "-"), tmpdir = dirname(full), fileext = ".xlsx")
   res <- .Call(C_xl_write, enc2utf8(tmp), plan$parts)
+  # Rust removes `tmp` itself if it made it and then failed.
   if (!is.null(res$status)) {
-    unlink(tmp)
     rlang::abort(paste0(basename(full), " could not be written: ", res$message, "."), call = call)
   }
   tmp

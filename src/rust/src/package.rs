@@ -115,9 +115,10 @@ fn cells(r: &str) -> Option<[i32; 4]> {
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
-    crate::read::check_inflation(&mut zip)?;
+    crate::read::check_inflation(&mut zip, file_len)?;
     let workbook = "xl/workbook.xml";
     let Some(wb_xml) = part(&mut zip, workbook) else {
         return Ok(Vec::new());
