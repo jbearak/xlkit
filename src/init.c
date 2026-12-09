@@ -79,7 +79,7 @@ typedef struct {
 
 XlResult xl_info(const char *path);
 XlResult xl_names(const char *path);
-XlResult xl_read(const char *path, const char *sheet);
+XlResult xl_read(const char *path, const char *sheet, const char *before);
 XlResult xl_create_new(const char *from, const char *to);
 XlResult xl_write(const char *path, const XlPlan *plan);
 XlResult xl_edit(const char *src, const char *dst, const XlEditPlan *plan);
@@ -200,12 +200,13 @@ static SEXP C_xl_create_new(SEXP from, SEXP to) {
   UNPROTECT(1);
   return out;
 }
-static SEXP C_xl_read(SEXP path, SEXP sheet) {
+static SEXP C_xl_read(SEXP path, SEXP sheet, SEXP before) {
   const char *p = utf8(path, "path");
   const char *s = utf8(sheet, "sheet");
+  const char *b = utf8(before, "before");
   XlResult *slot;
   SEXP ptr = PROTECT(new_owner(&slot));
-  own(ptr, slot, xl_read(p, s));
+  own(ptr, slot, xl_read(p, s, b));
   SEXP out = to_r(ptr);
   UNPROTECT(1);
   return out;
@@ -312,7 +313,7 @@ static SEXP C_xl_edit(SEXP src, SEXP dst, SEXP plan) {
 static const R_CallMethodDef calls[] = {
   {"C_xl_info", (DL_FUNC) &C_xl_info, 1},
   {"C_xl_names", (DL_FUNC) &C_xl_names, 1},
-  {"C_xl_read", (DL_FUNC) &C_xl_read, 2},
+  {"C_xl_read", (DL_FUNC) &C_xl_read, 3},
   {"C_xl_write", (DL_FUNC) &C_xl_write, 2},
   {"C_xl_create_new", (DL_FUNC) &C_xl_create_new, 2},
   {"C_xl_edit", (DL_FUNC) &C_xl_edit, 3},

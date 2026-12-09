@@ -27,7 +27,10 @@ The parts a write may change:
 - `xl/calcChain.xml`, removed with its relationship and content-type
   entry when a write overwrites a formula, since Excel repairs a file
   whose calculation chain lists a cell without one (`fullCalcOnLoad`
-  makes Excel build it again).
+  makes Excel build it again). It is removed only when laid out as
+  Excel writes it: one relationship to `calcChain.xml` beside the
+  workbook part, one content-type entry for it, and no other mention.
+  Otherwise it is left in place.
 
 Text is written as inline strings, so the shared string table is never
 rewritten. The worksheet splice is tested against Table Viewer's

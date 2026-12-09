@@ -119,3 +119,36 @@ test_that("a guess at a misspelled name skips names of very different length", {
   # Nor among so many names that comparing them all would take long.
   expect_null(xlkit:::closest("brths", c(rep("deaths", 200000), "births")))
 })
+
+test_that("cell formats that share one long number format are refused before they are copied", {
+  expect_error(xlsx_sheets(fixture("shared-format.xlsx")), "its cell formats would take more than 268435456 bytes")
+  expect_error(read_xlsx(fixture("shared-format.xlsx")), "its cell formats would take more than")
+})
+
+test_that("sheets that are each just sparse enough are refused together", {
+  expect_error(
+    read_sheets(fixture("sparse-sheets.xlsx"), header = FALSE),
+    "its sheets up to \"Births 2022\" span 19988480 cells, but only 4 of them hold anything"
+  )
+})
+
+test_that("shared strings that claim more strings than they unzip to are refused", {
+  expect_error(xlsx_sheets(fixture("sst-claim.xlsx")), "claim 2000000 strings")
+})
+
+test_that("a sheet added beside one that declares its own prefix declares it too", {
+  path <- temp_copy(fixture("sheet-prefix.xlsx"))
+  quietly(write_cells(path, "Notes", A1 = "births"))
+  con <- unz(path, "xl/workbook.xml")
+  xml <- paste(readLines(con, warn = FALSE), collapse = "")
+  close(con)
+  expect_match(xml, '<x:sheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="Notes"', fixed = TRUE)
+  expect_match(xml, '<x:calcPr xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', fixed = TRUE)
+  expect_identical(xlsx_sheets(path), c("Births", "Notes"))
+})
+
+test_that("a calculation chain relationship that points at a sheet does not remove it", {
+  path <- temp_copy(fixture("chain-target.xlsx"))
+  write_cells(path, "Total", A1 = 1)
+  expect_identical(read_xlsx(path, sheet = "Births")$births, c(98L, 105L))
+})
