@@ -104,7 +104,7 @@ read_one <- function(path, sheet, range, header, names, types, na, dates, call, 
     r <- parse_range(range, call)
     if (!is.null(r$name)) {
       want <- if (is.character(sheet) && length(sheet) == 1 && !is.na(sheet)) {
-        match(sheet, info$names)
+        match(tolower(sheet), tolower(info$names))
       } else if (is.numeric(sheet) && length(sheet) == 1 && !is.na(sheet) && sheet %in% seq_along(info$names)) {
         as.integer(sheet)
       }

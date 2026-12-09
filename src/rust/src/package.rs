@@ -129,20 +129,26 @@ pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
     let mut out = Vec::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "definedName" => {
-                let mut name = String::new();
+            // calamine reads a self-closing tag as an empty one, and lists
+            // only names that have a `name`.
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "definedName" =>
+            {
+                let mut name = None;
                 let mut scope = -1;
                 for a in e.attributes().flatten() {
                     let value = a
                         .normalized_value(XmlVersion::Implicit1_0)
                         .unwrap_or_default();
                     match a.key.local_name().as_ref() {
-                        "name" => name = value.into_owned(),
+                        "name" => name = Some(value.into_owned()),
                         "localSheetId" => scope = value.trim().parse().unwrap_or(-1),
                         _ => {}
                     }
                 }
-                out.push((name, scope));
+                if let Some(name) = name {
+                    out.push((name, scope));
+                }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
