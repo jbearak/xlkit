@@ -113,6 +113,44 @@ fn cells(r: &str) -> Option<[i32; 4]> {
     Some([r1 as i32 + 1, c1 as i32 + 1, r2 as i32 + 1, c2 as i32 + 1])
 }
 
+/// Each defined name with content, in document order (as calamine lists
+/// them), with the sheet position it belongs to (`localSheetId`), or -1
+/// for one of the whole workbook. calamine drops the position.
+pub fn defined_name_scopes(path: &str) -> Result<Vec<(String, i32)>, Failure> {
+    let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut zip =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
+    crate::read::check_inflation(&mut zip, file_len)?;
+    let Some(xml) = part(&mut zip, "xl/workbook.xml") else {
+        return Ok(Vec::new());
+    };
+    let mut reader = Reader::from_str(&xml);
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "definedName" => {
+                let mut name = String::new();
+                let mut scope = -1;
+                for a in e.attributes().flatten() {
+                    let value = a
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default();
+                    match a.key.local_name().as_ref() {
+                        "name" => name = value.into_owned(),
+                        "localSheetId" => scope = value.trim().parse().unwrap_or(-1),
+                        _ => {}
+                    }
+                }
+                out.push((name, scope));
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);

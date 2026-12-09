@@ -200,7 +200,7 @@ pub extern "C" fn xl_info(path: *const c_char) -> XlResult {
 }
 
 /// Defined names and Excel tables: strings are `name, sheet, formula`
-/// for each; ints are five per name (see `read::Named`).
+/// for each; ints are six per name (see `read::Named`).
 #[no_mangle]
 pub extern "C" fn xl_names(path: *const c_char) -> XlResult {
     run::<read::Failure, _>(&[path], |a| {

@@ -144,6 +144,10 @@ test_that("a name each sheet has is read from the sheet asked for", {
   expect_identical(read_xlsx(path, sheet = 2, range = "LocalBlock")$year, c(2023L, 2024L))
   expect_identical(read_xlsx(path, sheet = c(tab = "B"), range = "LocalBlock")$year, c(2023L, 2024L))
   expect_identical(read_xlsx(path, range = "LocalBlock")$year, c(2021L, 2022L))
+  # The name that belongs to the sheet, wherever its cells are.
+  expect_identical(read_xlsx(path, sheet = "A", range = "Other")$year, c(2023L, 2024L))
+  expect_identical(read_xlsx(path, sheet = "B", range = "Other")$year, c(2021L, 2022L))
+  expect_identical(read_xlsx(path, range = "LowerB")$year, c(2023L, 2024L))
 })
 
 test_that("a defined name for one cell reads that cell alone", {

@@ -98,23 +98,16 @@ check_limits <- function(r, range, call) {
 }
 
 # Where a table or defined name points: list(sheet, r1, c1, r2, c2).
-# Sheets can each have a name of their own with the same spelling; then
-# the one on sheet `want` is taken, if there is one.
+# Sheets can each have a name of their own with the same spelling. As in
+# Excel, the one belonging to sheet position `want` is taken, if there is
+# one, and otherwise the workbook's.
 resolve_name <- function(name, path, call, want = NULL) {
   names <- workbook_names(path, call)
   hit <- which(tolower(names$name) == tolower(name))
-  if (length(hit) > 1 && !is.null(want)) {
-    # Excel compares sheet names without regard to case.
-    on <- vapply(hit, function(k) {
-      on_sheet <- if (nzchar(names$formula[[k]])) {
-        r <- tryCatch(parse_range(sub("^=", "", names$formula[[k]]), call = NULL), error = function(e) NULL)
-        r$sheet
-      } else {
-        names$sheet[[k]]
-      }
-      !is.null(on_sheet) && identical(tolower(on_sheet), tolower(want))
-    }, logical(1))
-    if (any(on)) hit <- hit[on]
+  if (length(hit) > 1) {
+    own <- if (!is.null(want)) hit[names$scope[hit] == want - 1L] else integer()
+    global <- hit[names$scope[hit] == -1L]
+    hit <- if (length(own)) own else if (length(global)) global else hit
   }
   if (length(hit) == 0) {
     msg <- paste0(basename(path), " has no Excel table or defined name ", dquote(name), ".")

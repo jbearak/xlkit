@@ -778,7 +778,13 @@ def scoped_names():
         for row in rows:
             ws.append(row)
         ws.defined_names.add(DefinedName("LocalBlock", attr_text=f"{ws.title}!$A$1:$B$3"))
+    # Each sheet's Other is the other sheet's block, so a name's sheet is
+    # not the sheet its cells are on.
+    a.defined_names.add(DefinedName("Other", attr_text="B!$A$1:$B$3"))
+    b.defined_names.add(DefinedName("Other", attr_text="A!$A$1:$B$3"))
     wb.defined_names["FirstYear"] = DefinedName("FirstYear", attr_text="B!$A$2")
+    # Excel matches sheet names in either case.
+    wb.defined_names["LowerB"] = DefinedName("LowerB", attr_text="b!$A$1:$B$3")
     save(wb, os.path.join(FIXTURES, "scoped-names.xlsx"))
 
 

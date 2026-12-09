@@ -257,20 +257,27 @@ pub struct Named {
     pub formula: String,
     /// For a table: first row, first column, last row (above any totals
     /// row), last column, and the number of header rows (0 or 1). Zeros for
-    /// a defined name.
-    pub dims: [i32; 5],
+    /// a defined name. Then, for a defined name, the 0-based position of
+    /// the sheet it belongs to, or -1 for the workbook's; -1 for a table.
+    pub dims: [i32; 6],
 }
 
 pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
     let wb = open(path)?;
-    let mut out: Vec<Named> = wb
-        .defined_names()
+    let defined = wb.defined_names();
+    // Each name's sheet, when the workbook's own list lines up with
+    // calamine's; otherwise every name counts as the workbook's.
+    let scopes = crate::package::defined_name_scopes(path)?;
+    let aligned =
+        scopes.len() == defined.len() && scopes.iter().zip(defined).all(|((a, _), (b, _))| a == b);
+    let mut out: Vec<Named> = defined
         .iter()
-        .map(|(name, formula)| Named {
+        .enumerate()
+        .map(|(i, (name, formula))| Named {
             name: name.clone(),
             sheet: String::new(),
             formula: formula.clone(),
-            dims: [0; 5],
+            dims: [0, 0, 0, 0, 0, if aligned { scopes[i].1 } else { -1 }],
         })
         .collect();
     for t in crate::package::tables(path)? {
@@ -291,6 +298,7 @@ pub fn names(path: &str) -> Result<Vec<Named>, Failure> {
                 t.cells[2] - totals,
                 t.cells[3],
                 header,
+                -1,
             ],
         });
     }
@@ -697,7 +705,7 @@ mod tests {
         let named = names(&path).unwrap();
         let table = named.iter().find(|n| n.name == "BirthsTable").unwrap();
         assert_eq!(table.sheet, "Births 2024");
-        assert_eq!(table.dims, [5, 2, 40, 6, 1]);
+        assert_eq!(table.dims, [5, 2, 40, 6, 1, -1]);
         let regions = named.iter().find(|n| n.name == "RegionList").unwrap();
         assert_eq!(regions.formula, "Regions!$A$1:$C$6");
     }
