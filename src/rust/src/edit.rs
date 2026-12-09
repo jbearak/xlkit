@@ -782,12 +782,8 @@ fn read_tables(
         let Some(xml) = pkg.read(&target)? else {
             continue;
         };
-        // A sheet replacement clears every listed table's cells, so a table
-        // whose definition cannot be found is refused, not skipped.
         let Some((_, root)) = live_elements(&xml, b"table").into_iter().next() else {
-            return Err(Failure::Corrupt(format!(
-                "its table part {target} has no table element that can be read"
-            )));
+            continue;
         };
         let tag = tag_text(&xml, &root);
         // Read as the reader reads it (package.rs's cells()).

@@ -2198,6 +2198,31 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_rebinds_the_cells_prefix_is_refused() {
+        let main = SPREADSHEETML_NS;
+        let edit = [Edit {
+            row: 0,
+            col: 1,
+            value: Value::Number(1.0),
+        }];
+        let run = |xml: String| apply_edits(xml.as_bytes(), &edit, &mut KeepStyle);
+        // A prefixed sheetData whose row binds the prefix elsewhere.
+        let prefixed = format!(
+            r#"<x:worksheet xmlns:x="{main}"><x:sheetData><s:row r="1" xmlns:x="urn:other" xmlns:s="{main}"><s:c r="A1"><s:v>1</s:v></s:c></s:row></x:sheetData></x:worksheet>"#
+        );
+        assert_eq!(
+            run(prefixed).err(),
+            Some(SpliceError::Refused(Refusal::NamespaceRebound))
+        );
+        // Declaring the same namespace again changes nothing.
+        let same = format!(
+            r#"<worksheet xmlns="{main}"><sheetData><row r="1" xmlns="{main}"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#
+        );
+        let out = String::from_utf8(run(same).unwrap().xml).unwrap();
+        assert!(out.contains(r#"<c r="B1"><v>1</v></c>"#), "{out}");
+    }
+
+    #[test]
     fn elements_nested_too_deeply_are_refused() {
         let deep = |n: usize| {
             format!(
