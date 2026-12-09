@@ -186,7 +186,9 @@ struct Package {
 impl Package {
     fn open(path: &str) -> Result<Package, Failure> {
         let f = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
-        let zip = ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
+        let mut zip =
+            ZipArchive::new(BufReader::new(f)).map_err(|e| Failure::NotZip(e.to_string()))?;
+        crate::read::check_inflation(&mut zip).map_err(|e| Failure::Corrupt(e.message()))?;
         let names = (0..zip.len())
             .filter_map(|i| {
                 zip.name_for_index(i)
@@ -1373,7 +1375,7 @@ fn write_package(
 ) -> Result<(), Failure> {
     let io = |e: std::io::Error| Failure::Write(e.to_string());
     let z = |e: zip::result::ZipError| Failure::Write(e.to_string());
-    let file = crate::staging_file(dst).map_err(io)?;
+    let (file, staged) = crate::staging_file(dst).map_err(io)?;
     let mut w = ZipWriter::new(std::io::BufWriter::new(file));
     for i in 0..pkg.zip.len() {
         let f = pkg
@@ -1412,6 +1414,7 @@ fn write_package(
         .into_inner()
         .map_err(|e| Failure::Write(e.to_string()))?;
     file.sync_all().map_err(io)?;
+    staged.keep();
     Ok(())
 }
 

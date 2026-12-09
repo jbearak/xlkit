@@ -496,9 +496,13 @@ pub(crate) fn decode_xml(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let Some(semi) = tail.find(';') else {
-            out.push_str(tail);
-            return out;
+        // An entity ends within a few bytes of its `&`. Looking no further
+        // keeps a run of `&` without `;` linear rather than quadratic.
+        let window = &tail.as_bytes()[..tail.len().min(32)];
+        let Some(semi) = window.iter().position(|&b| b == b';') else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
         };
         let ent = &tail[1..semi];
         let ch = match ent {
@@ -550,6 +554,34 @@ pub(crate) fn encode_text(s: &str) -> String {
         }
     }
     out
+}
+
+/// Text for a cell's `<t>` element. SpreadsheetML writes a character XML
+/// cannot hold as `_xHHHH_`, so a reader turns any such run back into one
+/// character; a literal run therefore has its underscore written as
+/// `_x005F_`, and a control character takes that form instead of being
+/// dropped.
+pub(crate) fn encode_cell_text(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        let escape_run = c == '_'
+            && b.len() >= i + 7
+            && b[i + 1] == b'x'
+            && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+            && b[i + 6] == b'_';
+        if escape_run {
+            out.push_str("_x005F_");
+        } else if (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
+            || c == '\u{FFFE}'
+            || c == '\u{FFFF}'
+        {
+            out.push_str(&format!("_x{:04X}_", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    encode_text(&out)
 }
 
 /// Text for an attribute value in double quotes.
@@ -826,20 +858,24 @@ struct Frame {
     qname: String,
     default: String,
     bindings: Vec<(String, String)>,
-    start: usize,
     worksheet: bool,
     in_sheet_data: bool,
-    mc_alternate: bool,
+    /// Where the nearest enclosing `mc:AlternateContent` directly under the
+    /// worksheet starts, this element included.
+    mc_alternate: Option<usize>,
 }
 
-fn resolve_prefix(stack: &[Frame], own: &[(String, String)], prefix: &str) -> String {
+/// The namespaces each prefix is bound to by the open elements, innermost
+/// last. Looking a prefix up here, rather than walking the open elements,
+/// keeps deeply nested markup linear.
+type Scopes = HashMap<String, Vec<String>>;
+
+fn resolve_prefix(scopes: &Scopes, own: &[(String, String)], prefix: &str) -> String {
     if let Some((_, ns)) = own.iter().rev().find(|(p, _)| p == prefix) {
         return ns.clone();
     }
-    for f in stack.iter().rev() {
-        if let Some((_, ns)) = f.bindings.iter().rev().find(|(p, _)| p == prefix) {
-            return ns.clone();
-        }
+    if let Some(ns) = scopes.get(prefix).and_then(|v| v.last()) {
+        return ns.clone();
     }
     if prefix == "xml" {
         "http://www.w3.org/XML/1998/namespace".into()
@@ -911,6 +947,7 @@ pub struct Structure {
 /// `scan_worksheet_structure`).
 pub fn structure(xml: &[u8]) -> Structure {
     let mut stack: Vec<Frame> = Vec::new();
+    let mut scopes: Scopes = HashMap::new();
     let mut pos = 0;
     let mut saw_root = false;
     let mut saw_sheet_data = false;
@@ -965,7 +1002,12 @@ pub fn structure(xml: &[u8]) -> Structure {
             let q = text(xml, start + 2, ne);
             match stack.last() {
                 Some(f) if f.qname == q => {
-                    stack.pop();
+                    let f = stack.pop().expect("an open element");
+                    for (p, _) in &f.bindings {
+                        if let Some(v) = scopes.get_mut(p) {
+                            v.pop();
+                        }
+                    }
                 }
                 _ => break,
             }
@@ -996,7 +1038,7 @@ pub fn structure(xml: &[u8]) -> Structure {
         });
         let ns = match &prefix {
             None => default.clone(),
-            Some(p) => resolve_prefix(&stack, &decl.bindings, p),
+            Some(p) => resolve_prefix(&scopes, &decl.bindings, p),
         };
         let direct = stack.last().is_some_and(|f| f.worksheet);
         let authoritative =
@@ -1050,17 +1092,23 @@ pub fn structure(xml: &[u8]) -> Structure {
             consider(&mut out, 1, start, 0, Refusal::MarkupCompatibility);
         }
         if local == "sheetData" && is_sml(&ns) {
-            if let Some(f) = stack.iter().rev().find(|f| f.mc_alternate) {
-                let s = f.start;
+            if let Some(s) = stack.last().and_then(|f| f.mc_alternate) {
                 consider(&mut out, 2, s, 0, Refusal::MarkupCompatibility);
             }
         }
         if !is_self_closing(xml, start, tag_end) {
+            for (p, ns) in &decl.bindings {
+                scopes.entry(p.clone()).or_default().push(ns.clone());
+            }
+            let mc_alternate = if mc_alternate {
+                Some(start)
+            } else {
+                stack.last().and_then(|f| f.mc_alternate)
+            };
             stack.push(Frame {
                 qname,
                 default,
                 bindings: decl.bindings,
-                start,
                 worksheet,
                 in_sheet_data,
                 mc_alternate,
@@ -1377,7 +1425,7 @@ fn cell_xml(e: &Edit, style: Option<u32>, p: &str) -> String {
         Value::Formula(f) => format!("<{p}c r=\"{r}\"{s}><{p}f>{}</{p}f></{p}c>", encode_text(f)),
         Value::Text(t) => format!(
             "<{p}c r=\"{r}\"{s} t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>",
-            encode_text(t)
+            encode_cell_text(t)
         ),
     }
 }
@@ -1999,6 +2047,43 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         let tagged = format!("{xml}<x:c/>");
         assert!(needs_body_scan(tagged.as_bytes(), 0, tagged.len()));
+    }
+
+    #[test]
+    fn ampersands_without_semicolons_are_decoded_once() {
+        // Searching the rest of the text for a `;` after each `&` made
+        // this quadratic. Entities after the run are still decoded.
+        let run = "&".repeat(2_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(decode_xml(&format!("{run};")), format!("{run};"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(
+            decode_xml(&format!("&&{}&lt;", "x".repeat(40))),
+            format!("&&{}<", "x".repeat(40))
+        );
+        assert_eq!(decode_xml("&#x41;&#66;&amp;"), "AB&");
+    }
+
+    #[test]
+    fn deep_nesting_is_scanned_in_linear_time() {
+        // Looking up an unbound prefix walked every open element, so
+        // 200,000 nested prefixed elements took minutes.
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData>{}</sheetData></worksheet>",
+            "<x:c>".repeat(200_000)
+        );
+        let started = std::time::Instant::now();
+        let st = structure(xml.as_bytes());
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(st.refusal.is_some());
+    }
+
+    #[test]
+    fn cell_text_keeps_escape_like_runs_and_control_characters() {
+        assert_eq!(encode_cell_text("pre_x0041_post"), "pre_x005F_x0041_post");
+        assert_eq!(encode_cell_text("a\u{1}b"), "a_x0001_b");
+        assert_eq!(encode_cell_text("_x00_ & _xZZZZ_"), "_x00_ &amp; _xZZZZ_");
+        assert_eq!(encode_cell_text("tab\there"), "tab\there");
     }
 
     fn edit(xml: &str, edits: &[Edit]) -> String {

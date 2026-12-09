@@ -139,6 +139,15 @@ write_xlsx <- function(x, path, sheet = "Sheet1", header = "names", values = "la
   invisible(path)
 }
 
+# The file a symbolic link points to, or `full` itself. A workbook is
+# replaced by moving a new file over it, which would replace the link
+# with a file of its own and leave the file it points to as it was.
+follow_link <- function(full) {
+  link <- Sys.readlink(full)
+  if (is.na(link) || !nzchar(link)) return(full)
+  normalizePath(full, mustWork = FALSE)
+}
+
 check_write_path <- function(path, call) {
   if (!rlang::is_string(path) || !nzchar(path)) {
     rlang::abort("`path` must be the path of an .xlsx file, as one string.", call = call)
@@ -149,7 +158,7 @@ check_write_path <- function(path, call) {
       i = "xlkit writes .xlsx workbooks; Excel will not open one with another extension."
     ), call = call)
   }
-  full <- path.expand(path)
+  full <- follow_link(path.expand(path))
   if (dir.exists(full)) rlang::abort(paste0(path, " is a folder, not an .xlsx file."), call = call)
   if (!dir.exists(dirname(full))) {
     rlang::abort(c(
@@ -278,6 +287,10 @@ check_sheet_names <- function(names, call) {
       bad(paste0("Sheet name ", dquote(name), " has ", and_list(dquote(forbidden)),
                  ", which Excel does not allow in sheet names."), name)
     }
+    if (xml_unsafe(name)) {
+      bad(paste0("Sheet name ", dquote(name), " has a control character, which Excel does not allow in sheet names."),
+          name)
+    }
     if (nchar(name) > 31) {
       bad(paste0("Sheet name ", dquote(name), " has ", nchar(name),
                  " characters, which is more than the 31 Excel allows in sheet names."), name)
@@ -306,6 +319,7 @@ check_sheet_names <- function(names, call) {
 # A name Excel allows, close to `name` and unlike the other names.
 valid_sheet_name <- function(name, names) {
   s <- gsub("[\\[\\]:*?/\\\\]", "-", name, perl = TRUE)
+  s <- xml_safe(s)
   s <- gsub("^'+|'+$", "", s)
   s <- substr(s, 1, 31)
   if (!nzchar(s) || tolower(s) == "history") s <- paste0(substr(s, 1, 29), " 1")
@@ -343,6 +357,10 @@ check_formats <- function(formats, columns, of_x, call) {
       any(!nzchar(formats))) {
     rlang::abort("`formats` must be number formats named by column, such as c(births = \"#,##0\", asfr = \"0.0\").",
                  call = call)
+  }
+  if (any(xml_unsafe(formats))) {
+    rlang::abort(paste0("`formats` has a control character, which Excel cannot store, in the format for ",
+                        and_list(paste0("`", nm[xml_unsafe(formats)], "`")), "."), call = call)
   }
   bad <- setdiff(nm, columns)
   if (length(bad)) not_columns("formats", bad, columns, of_x, call)
@@ -467,12 +485,13 @@ existing_file <- function(path, full, call) {
 
 # Write the plan to a temporary file beside `full`, then move it over
 # `full`, so an error leaves an existing file as it was (ADR 0005).
-# Without `replace`, the new file is copied to a file created only if
-# none exists, so one another program made since the check above is
-# never overwritten.
+# Without `replace`, the new file takes its name only if no file has it,
+# so one another program made since the check above is never
+# overwritten.
 write_plan <- function(plan, path, full, replace, call) {
   tmp <- tempfile(paste0(".", basename(full), "-"), tmpdir = dirname(full), fileext = ".tmp")
-  on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
+  # Rust creates `tmp` only if no file has its name, and removes it if it
+  # fails, so only a file it made is removed here.
   res <- .Call(C_xl_write, enc2utf8(tmp), plan$parts)
   if (!is.null(res$status)) {
     file <- basename(path)
@@ -483,7 +502,9 @@ write_plan <- function(plan, path, full, replace, call) {
     )
     rlang::abort(msg, call = call)
   }
+  on.exit(unlink(tmp, expand = FALSE), add = TRUE)
   if (!replace) {
+    new_file_mode(tmp)
     made <- .Call(C_xl_create_new, enc2utf8(tmp), enc2utf8(full))
     if (!is.null(made$status)) {
       rlang::abort(paste0(basename(path), " could not be written: ", made$message, "."), call = call)
@@ -494,6 +515,10 @@ write_plan <- function(plan, path, full, replace, call) {
   move_over(tmp, full, path, call)
 }
 
+# Give the finished file `tmp`, which Rust makes readable by its owner
+# alone, the usual permissions for a new file.
+new_file_mode <- function(tmp) Sys.chmod(tmp, "666")
+
 # Move the finished file `tmp` over `full`. On Windows a file Excel has
 # open cannot be replaced, and the error says so.
 move_over <- function(tmp, full, path, call) {
@@ -503,7 +528,7 @@ move_over <- function(tmp, full, path, call) {
   # If the permissions cannot be set, the file is not replaced, unless
   # it has them already (as on a drive without Unix permissions).
   if (is.na(mode)) {
-    Sys.chmod(tmp, "666")
+    new_file_mode(tmp)
   } else if (!Sys.chmod(tmp, mode, use_umask = FALSE) && !identical(file.mode(tmp), mode)) {
     rlang::abort(paste0(basename(path), " could not be replaced: the new file could not be given its permissions."),
                  call = call)

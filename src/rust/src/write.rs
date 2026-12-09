@@ -11,7 +11,6 @@ use rust_xlsxwriter::{
     Color, Format, FormatAlign, FormatBorder, FormatUnderline, Formula, Workbook, Worksheet,
     XlsxError,
 };
-use std::io::Write;
 
 /// Cell kinds in `Plan::kinds`.
 pub const BLANK: i32 = 0;
@@ -341,9 +340,13 @@ pub fn write(path: &str, plan: &Plan) -> Result<(), Failure> {
         workbook.push_worksheet(ws);
     }
     let io = |e: std::io::Error| Failure::Io(e.to_string());
-    let mut out = std::io::BufWriter::new(crate::staging_file(path).map_err(io)?);
+    let (file, staged) = crate::staging_file(path).map_err(io)?;
+    let mut out = std::io::BufWriter::new(file);
     workbook.save_to_writer(&mut out).map_err(writer_failure)?;
-    out.flush().map_err(io)
+    let file = out.into_inner().map_err(|e| io(e.into_error()))?;
+    file.sync_all().map_err(io)?;
+    staged.keep();
+    Ok(())
 }
 
 #[cfg(test)]

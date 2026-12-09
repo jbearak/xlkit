@@ -114,7 +114,7 @@ resolve_name <- function(name, path, call) {
   n <- names[hit[[1]], ]
   if (!nzchar(n$formula)) {
     return(list(sheet = n$sheet, r1 = n$r1, c1 = n$c1, r2 = n$r2, c2 = n$c2, form = "cells", text = name,
-                table_header_rows = n$header_rows))
+                table_header_rows = n$header_rows, named = TRUE))
   }
   formula <- sub("^=", "", n$formula)
   r <- tryCatch(parse_range(formula, call = NULL), error = function(e) NULL)
@@ -125,6 +125,7 @@ resolve_name <- function(name, path, call) {
     ), call = call)
   }
   r$text <- name
+  r$named <- TRUE
   r
 }
 
@@ -206,7 +207,25 @@ resolve_rect <- function(g, r, header, sheet, call) {
     }
     rect[[1]] <- top
   }
+  if (isTRUE(r$named)) too_sparse(rect, g, r$text, call)
   rect
+}
+
+# Refuse a rectangle that a workbook's table or defined name gives when it
+# is far larger than the cells it holds, as the reader refuses a sheet
+# (too_sparse() in src/rust/src/read.rs): past ten million cells, at
+# least one in sixteen must hold something. A small file could otherwise
+# make R set aside room for billions of empty cells.
+too_sparse <- function(rect, g, name, call) {
+  area <- (rect[[3]] - rect[[1]] + 1) * (rect[[4]] - rect[[2]] + 1)
+  filled <- sum(g$kind != 0L)
+  if (area > 1e7 && area > 16 * filled) {
+    rlang::abort(paste0(
+      dquote(name), " covers ", range_text(rect[[1]], rect[[2]], rect[[3]], rect[[4]]), ", ",
+      format(area, big.mark = ",", scientific = FALSE), " cells, but only ",
+      format(filled, big.mark = ",", scientific = FALSE), " cells of its sheet hold anything."
+    ), call = call)
+  }
 }
 
 # The error for header rows below the last row with data in `where`,

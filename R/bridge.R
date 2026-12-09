@@ -108,7 +108,8 @@ read_grid <- function(path, sheet, call) {
     kind = bytes[seq_len(n)],
     pad = bytes[n + seq_len(n)],
     num = res$doubles,
-    text = res$strings,
+    # Each distinct text comes once, and each cell says which it holds.
+    text = res$strings[ints[6 + 4 * n_merged + seq_len(n)] + 1L],
     merged = merged
   )
 }

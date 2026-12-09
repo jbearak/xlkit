@@ -683,6 +683,63 @@ def hostile():
 
     save(wb, os.path.join(FIXTURES, "big-table.xlsx"), whole)
 
+    # A defined name that says it covers the whole sheet, over four rows
+    # of births.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["year", "births"])
+    for year, births in [(2021, 120), (2022, 98), (2023, 105)]:
+        ws.append([year, births])
+    wb.defined_names["Everything"] = DefinedName("Everything", attr_text="Data!$A$1:$XFD$1048576")
+    save(wb, os.path.join(FIXTURES, "big-name.xlsx"))
+
+    # One shared string of 100,000 characters shown in 2,000 cells: 200
+    # million characters if each cell kept its own copy.
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    for row in range(1, 2001):
+        ws.cell(row=row, column=1, value="x")
+    long_text = b"births " * 14285 + b"births"
+    sst = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2000" '
+        b'uniqueCount="1"><si><t>' + long_text + b"</t></si></sst>"
+    )
+
+    def shared(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            old = b't="inlineStr"><is><t>x</t></is>'
+            assert data.count(old) == 2000
+            data = data.replace(old, b't="s"><v>0</v>')
+        elif name == "xl/_rels/workbook.xml.rels":
+            data = data.replace(b"</Relationships>", (
+                b'<Relationship Id="rIdSst" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                b'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'))
+        elif name == "[Content_Types].xml":
+            data = data.replace(b"</Types>", (
+                b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+                b'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'))
+        return data
+
+    save(wb, os.path.join(FIXTURES, "repeated-string.xlsx"), shared, [("xl/sharedStrings.xml", sst)])
+
+    # A styles part that unzips to 257 MiB, nearly all of it one XML
+    # comment, from a file of a few hundred kilobytes. Its zip entry
+    # gives its true size.
+    wb = openpyxl.Workbook()
+    wb.active.title = "Sheet1"
+    wb.active["A1"] = 120
+    pad = b"<!--" + b" " * (257 << 20) + b"-->"
+
+    def inflate(name, data):
+        if name == "xl/styles.xml":
+            data = data.replace(b"<numFmts", pad + b"<numFmts", 1)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "inflated-styles.xlsx"), inflate)
+
     # A workbook part whose zip entry says it is a pebibyte when unzipped
     # (in a ZIP64 extra field), though it is a few hundred bytes.
     wb = openpyxl.Workbook()

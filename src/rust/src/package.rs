@@ -103,35 +103,21 @@ fn rels(
     out
 }
 
-/// "B5" as (row, column), 1-based.
-fn cell(s: &str) -> Option<(i32, i32)> {
-    let s = s.trim_start_matches('$');
-    let letters: String = s.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits = s[letters.len()..].trim_start_matches('$');
-    if letters.is_empty() || digits.is_empty() {
+/// A table's `ref`, such as "A2:B3", as 1-based `[r1, c1, r2, c2]`: None
+/// unless both corners are on the sheet and in order.
+fn cells(r: &str) -> Option<[i32; 4]> {
+    let [r1, c1, r2, c2] = crate::splice::parse_range(&r.to_ascii_uppercase())?;
+    if r1 > r2 || c1 > c2 {
         return None;
     }
-    let mut col = 0i32;
-    for c in letters.chars() {
-        col = col * 26 + (c.to_ascii_uppercase() as i32 - 'A' as i32 + 1);
-    }
-    Some((digits.parse().ok()?, col))
-}
-
-fn cells(r: &str) -> Option<[i32; 4]> {
-    let mut it = r.split(':');
-    let a = cell(it.next()?)?;
-    let b = match it.next() {
-        Some(b) => cell(b)?,
-        None => a,
-    };
-    Some([a.0, a.1, b.0, b.1])
+    Some([r1 as i32 + 1, c1 as i32 + 1, r2 as i32 + 1, c2 as i32 + 1])
 }
 
 pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
     let mut zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| Failure::NotZip(e.to_string()))?;
+    crate::read::check_inflation(&mut zip)?;
     let workbook = "xl/workbook.xml";
     let Some(wb_xml) = part(&mut zip, workbook) else {
         return Ok(Vec::new());
@@ -206,5 +192,10 @@ mod tests {
         assert_eq!(cells("A2:B3"), Some([2, 1, 3, 2]));
         assert_eq!(cells("$C$4"), Some([4, 3, 4, 3]));
         assert_eq!(cells("AA10:AB12"), Some([10, 27, 12, 28]));
+        // Off the sheet, out of order, or too long to count.
+        assert_eq!(cells("A1:XFE1"), None);
+        assert_eq!(cells("A1048577"), None);
+        assert_eq!(cells("B2:A1"), None);
+        assert_eq!(cells("AAAAAAAAAAAAAAAAAAAAAAAAAAAA1"), None);
     }
 }
