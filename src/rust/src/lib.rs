@@ -120,6 +120,21 @@ fn failed(status: i32, message: &str) -> XlResult {
     r
 }
 
+/// Create the temporary file a workbook is written to before it replaces
+/// the real one: only if no file has that name (so not through a link
+/// another user left there), and readable by its owner alone until R gives
+/// it its final permissions.
+pub(crate) fn staging_file(path: &str) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 /// Run `f` on the UTF-8 strings behind `args`, turning failures and panics
 /// into a status and message.
 fn run<E: Fail, F: FnOnce(&[&str]) -> Result<Out, E>>(args: &[*const c_char], f: F) -> XlResult {

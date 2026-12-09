@@ -497,6 +497,10 @@ write_plan <- function(plan, path, full, replace, call) {
 # Move the finished file `tmp` over `full`. On Windows a file Excel has
 # open cannot be replaced, and the error says so.
 move_over <- function(tmp, full, path, call) {
+  # Rust makes `tmp` readable by its owner alone; it takes the permissions
+  # of the file it replaces, or the usual ones for a new file.
+  mode <- file.mode(full)
+  if (is.na(mode)) Sys.chmod(tmp, "666") else Sys.chmod(tmp, mode, use_umask = FALSE)
   why <- NULL
   ok <- withCallingHandlers(
     file.rename(tmp, full),

@@ -367,7 +367,22 @@ run_edit <- function(p, parts, path, full, call, src = full) {
   on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
   res <- .Call(C_xl_edit, enc2utf8(src), enc2utf8(tmp), parts)
   if (!is.null(res$status)) edit_failed(res, path, p$sheet, call)
-  move_over(tmp, full, path, call)
+  if (identical(src, full)) {
+    move_over(tmp, full, path, call)
+  } else {
+    # A new workbook is copied to a file created only if none exists, so
+    # one another program made in the meantime is never overwritten.
+    made <- .Call(C_xl_create_new, enc2utf8(tmp), enc2utf8(full))
+    if (!is.null(made$status)) {
+      rlang::abort(paste0(basename(path), " could not be written: ", made$message, "."), call = call)
+    }
+    if (made$ints[[1]] == 0L) {
+      rlang::abort(c(
+        paste0(basename(path), " was made by another program while xlkit was writing it. Nothing was written."),
+        i = "Run again to write into it."
+      ), call = call)
+    }
+  }
   # Said only once the sheet is really there.
   if (!is.null(p$added)) rlang::inform(p$added)
   s <- res$strings
