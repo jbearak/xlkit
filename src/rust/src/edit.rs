@@ -658,62 +658,79 @@ fn read_tables(
     rel_list: &[Rel],
 ) -> Result<Vec<Table>, Failure> {
     let mut out = Vec::new();
-    // The tags whose namespace declarations a tablePart inherits.
-    let outer: Vec<String> = [&b"tableParts"[..], b"worksheet"]
-        .iter()
-        .filter_map(|local| live_elements(sheet_xml, local).into_iter().next())
-        .map(|(_, s)| tag_text(sheet_xml, &s))
-        .collect();
-    let listed: HashSet<String> = live_elements(sheet_xml, b"tablePart")
+    // The relationship ids of the worksheet's own tableParts: the direct
+    // children of its direct child, not a tablePart in an extension.
+    let listed: HashSet<String> = match element_children(sheet_xml, b"worksheet")
         .into_iter()
-        .filter_map(|(_, s)| rel_id(&tag_text(sheet_xml, &s), &outer))
-        .collect();
+        .find(|(local, _)| local == "tableParts")
+    {
+        Some((_, tp)) => {
+            let xml = &sheet_xml[tp.start..tp.end];
+            // The tags whose namespace declarations a tablePart inherits.
+            let outer: Vec<String> = live_elements(sheet_xml, b"worksheet")
+                .into_iter()
+                .next()
+                .map(|(_, s)| tag_text(sheet_xml, &s))
+                .into_iter()
+                .chain(std::iter::once(tag_text(sheet_xml, &tp)))
+                .collect();
+            element_children(xml, b"tableParts")
+                .into_iter()
+                .filter(|(local, _)| local == "tablePart")
+                .filter_map(|(_, s)| rel_id(&tag_text(xml, &s), &outer))
+                .collect()
+        }
+        None => HashSet::new(),
+    };
     if listed.is_empty() {
         return Ok(out);
     }
     let Some(r) = pkg.read(&rels_name(sheet_part))? else {
         return Ok(out);
     };
+    // Part names are compared in lower case, as Excel and calamine find
+    // parts whatever their case.
     let mut targets: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut mine: HashSet<String> = HashSet::new();
     for rel in rels(&r, dir_of(sheet_part)) {
         if rel.external || !rel.typ.ends_with("/table") || !listed.contains(&rel.id) {
             continue;
         }
-        if seen.insert(rel.target.clone()) {
+        if mine.insert(rel.target.to_ascii_lowercase()) {
             targets.push(rel.target);
         }
     }
     if targets.is_empty() {
         return Ok(out);
     }
-    // The tables other sheets' relationships name, each sheet's read once.
-    let mut others: HashSet<String> = HashSet::new();
-    let mut seen_parts: HashSet<&str> = HashSet::new();
+    // Another sheet whose relationships name one of these tables, each
+    // sheet's read once.
+    let own = sheet_part.to_ascii_lowercase();
+    let mut seen_parts: HashSet<String> = HashSet::new();
     for rel in rel_list {
+        let part = rel.target.to_ascii_lowercase();
         if rel.external
             || !rel.typ.ends_with("/worksheet")
-            || rel.target == sheet_part
-            || !seen_parts.insert(&rel.target)
+            || part == own
+            || !seen_parts.insert(part)
         {
             continue;
         }
         let Some(r) = pkg.read(&rels_name(&rel.target))? else {
             continue;
         };
-        others.extend(
-            rels(&r, dir_of(&rel.target))
-                .into_iter()
-                .filter(|t| !t.external && t.typ.ends_with("/table"))
-                .map(|t| t.target),
-        );
-    }
-    for target in targets {
-        if others.contains(&target) {
+        if let Some(t) = rels(&r, dir_of(&rel.target)).into_iter().find(|t| {
+            !t.external
+                && t.typ.ends_with("/table")
+                && mine.contains(&t.target.to_ascii_lowercase())
+        }) {
             return Err(Failure::Corrupt(format!(
-                "its table part {target} belongs to more than one sheet"
+                "its table part {} belongs to more than one sheet",
+                t.target
             )));
         }
+    }
+    for target in targets {
         let Some(xml) = pkg.read(&target)? else {
             continue;
         };

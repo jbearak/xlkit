@@ -238,7 +238,16 @@ test_that("a header or range that stretches a few far cells over the sheet is re
   path <- temp_xlsx()
   do.call(write_cells, c(list(path, "Births"), cells))
   expect_error(read_xlsx(path, header = 1), "`header = 1` covers A1:J1048576, 10,485,760 cells, but only 10 cells")
-  expect_error(read_sheets(path, header = 1), "`header = 1` covers A1:J1048576")
+  # Two sheets that each stretch just far enough to pass alone.
+  cells <- stats::setNames(as.list(1:10), paste0(LETTERS[1:10], "600000"))
+  path <- temp_xlsx()
+  do.call(write_cells, c(list(path, "Births"), cells))
+  do.call(write_cells, c(list(path, "Deaths"), cells))
+  expect_identical(dim(read_xlsx(path, "Deaths", header = 1)), c(599999L, 10L))
+  expect_error(
+    read_sheets(path, header = 1),
+    "`header = 1` on the sheets up to this one covers 12,000,000 cells, but only 20 cells of those sheets hold anything"
+  )
   # Unstretched, the same cells read as they are.
   expect_identical(dim(read_xlsx(path, header = FALSE)), c(1L, 10L))
 })
