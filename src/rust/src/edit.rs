@@ -295,17 +295,14 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     get_attr(b, 0, b.len(), name)
 }
 
-/// The relationship id on a `<sheet>` tag: `r:id`, or an `id` whose
-/// prefix the tag, or a tag around it in `outer`, declares as the
-/// relationships namespace, however the attribute is spaced.
+/// The relationship id on a `<sheet>` tag: an `id` whose prefix the tag,
+/// or a tag around it in `outer`, declares as the relationships
+/// namespace, however the attribute is spaced.
 fn rel_id(tag: &str, outer: &[String]) -> Option<String> {
     const RELS: [&str; 2] = [
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         "http://purl.oclc.org/ooxml/officeDocument/relationships",
     ];
-    if let Some(v) = attr(tag, "r:id") {
-        return Some(v);
-    }
     let mut reader = quick_xml::Reader::from_str(tag);
     let keys: Vec<String> = match reader.read_event() {
         Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => e
@@ -1707,6 +1704,11 @@ mod tests {
         );
         assert_eq!(
             rel_id(r#"<sheet name="Births" x:id="rId2"/>"#, &outer),
+            None
+        );
+        let foreign = vec![r#"<workbook xmlns:r="urn:other">"#.to_string()];
+        assert_eq!(
+            rel_id(r#"<sheet name="Births" r:id="rId2"/>"#, &foreign),
             None
         );
     }

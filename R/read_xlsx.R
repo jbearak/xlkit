@@ -294,7 +294,8 @@ header_text <- function(g, rows, cols) {
     for (k in seq_len(nrow(m))) {
       top_left <- cell_text(column_cells(g, row, m[k, 1]), g$is_1904)
       if (is.na(top_left)) next
-      fill <- cols > m[k, 1] & cols <= m[k, 2]
+      # `cols` is consecutive columns, so the range is filled by position.
+      fill <- seq(max(m[k, 1] + 1, cols[[1]]), min(m[k, 2], cols[[length(cols)]])) - cols[[1]] + 1
       t[fill] <- top_left
     }
     gsub("\\s+", " ", trimws(t))

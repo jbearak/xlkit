@@ -8,7 +8,8 @@
 
 use crate::read::Failure;
 use quick_xml::events::Event;
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader, XmlVersion};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -204,6 +205,11 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
         let Ok(name) = f.name().map(|n| n.into_owned()) else {
             continue;
         };
+        if name.contains('\\') {
+            return Err(Failure::Corrupt(format!(
+                "its part {name} has a backslash in its name"
+            )));
+        }
         if let Some(other) = lower.insert(name.to_ascii_lowercase(), name.clone()) {
             return Err(Failure::Corrupt(format!(
                 "it has parts named {other} and {name}, which differ only in case"
@@ -236,6 +242,12 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
     let Some(workbook) = actual("xl/workbook.xml") else {
         return Ok(()); // calamine says what is wrong
     };
+    // The names and tables are read from xl/workbook.xml by that name.
+    if workbook != "xl/workbook.xml" {
+        return Err(Failure::Corrupt(format!(
+            "its workbook is the part {workbook}, and xlkit reads only xl/workbook.xml"
+        )));
+    }
     let mut wb_rels = HashMap::new();
     if let Some(rels_part) = actual("xl/_rels/workbook.xml.rels") {
         each_element(zip, &rels_part, "Relationship", &["Id", "Target"], |r| {
@@ -245,31 +257,72 @@ pub fn check_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Failu
             true
         });
     }
+    // Each sheet must have a name and exactly one relationship id, in the
+    // relationships namespace: calamine takes the last attribute named
+    // `id` whatever its prefix, so a tag with two could mean one sheet
+    // here and another there.
+    const RELS: [&str; 2] = [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships",
+    ];
     let mut names = HashSet::new();
     let mut parts: HashMap<String, String> = HashMap::new();
     let mut failure = None;
-    each_element(zip, &workbook, "sheet", &["name", "r:id", "id"], |s| {
-        let [Some(name), rid, id] = s.as_slice() else {
-            return true;
-        };
-        if !names.insert(name.to_lowercase()) {
-            failure = Some(format!("it has two sheets named \"{name}\""));
-            return false;
-        }
-        let part = rid
-            .as_ref()
-            .or(id.as_ref())
-            .and_then(|rid| wb_rels.get(rid));
-        if let Some(part) = part {
-            if let Some(other) = parts.insert(part.clone(), name.clone()) {
-                failure = Some(format!(
-                    "its sheets \"{other}\" and \"{name}\" are both the part {part}"
-                ));
-                return false;
+    let entry = zip
+        .by_name(&workbook)
+        .map_err(|e| Failure::Corrupt(e.to_string()))?;
+    let mut reader = NsReader::from_reader(BufReader::new(entry));
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.local_name().as_ref() == "sheet" => {
+                let mut name = None;
+                let mut ids = Vec::new();
+                for a in e.attributes().flatten() {
+                    let (ns, local) = reader.resolver().resolve_attribute(a.key);
+                    let value = || {
+                        a.normalized_value(XmlVersion::Implicit1_0)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_default()
+                    };
+                    if local.as_ref() == "name" && a.key.prefix().is_none() {
+                        name = Some(value());
+                    } else if local.as_ref() == "id" {
+                        let rels = matches!(ns, ResolveResult::Bound(n) if RELS.iter().any(|r| n.as_ref() == *r));
+                        ids.push((rels, value()));
+                    }
+                }
+                let Some(name) = name else {
+                    failure = Some("one of its sheets has no name".to_string());
+                    break;
+                };
+                let rid = match ids.as_slice() {
+                    [(true, rid)] => rid.clone(),
+                    _ => {
+                        failure = Some(format!(
+                            "its sheet \"{name}\" does not have exactly one relationship id"
+                        ));
+                        break;
+                    }
+                };
+                if !names.insert(name.to_lowercase()) {
+                    failure = Some(format!("it has two sheets named \"{name}\""));
+                    break;
+                }
+                if let Some(part) = wb_rels.get(&rid) {
+                    if let Some(other) = parts.insert(part.clone(), name.clone()) {
+                        failure = Some(format!(
+                            "its sheets \"{other}\" and \"{name}\" are both the part {part}"
+                        ));
+                        break;
+                    }
+                }
             }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-        true
-    });
+        buf.clear();
+    }
     match failure {
         Some(m) => Err(Failure::Corrupt(m)),
         None => Ok(()),
@@ -306,7 +359,10 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
         let Some((_, sheet_part)) = wb_rels.get(&rid) else {
             continue;
         };
-        if !seen_parts.insert(sheet_part.clone()) {
+        let Some(at) = zip.index_for_name(sheet_part) else {
+            continue;
+        };
+        if !seen_parts.insert(at) {
             continue;
         }
         let targets = rels(&mut zip, sheet_part)
@@ -314,7 +370,10 @@ pub fn tables(path: &str) -> Result<Vec<TableDef>, Failure> {
             .filter(|(typ, _)| typ.ends_with("/table"))
             .map(|(_, target)| target);
         for target in targets {
-            if !seen_tables.insert(target.clone()) {
+            let Some(at) = zip.index_for_name(&target) else {
+                continue;
+            };
+            if !seen_tables.insert(at) {
                 continue;
             }
             const WANTED: [&str; 5] = [
@@ -494,11 +553,41 @@ mod tests {
         assert!(twice.unwrap().contains("differ only in case"));
         let elsewhere = check(&[
             ("_rels/.rels", root("xl/real.xml")),
-            ("xl/workbook.xml", wb),
+            ("xl/workbook.xml", wb.clone()),
         ]);
         assert!(elsewhere
             .unwrap()
             .contains("its workbook is the part xl/real.xml"));
+        let cased = check(&[("XL/Workbook.xml", wb)]);
+        assert!(cased
+            .unwrap()
+            .contains("its workbook is the part XL/Workbook.xml"));
+        let slash = check(&[("xl\\workbook.xml", String::new())]);
+        assert!(slash.unwrap().contains("has a backslash"));
+        // Every sheet has a name and one id, in the relationships namespace.
+        let tag = |sheet: &str| {
+            check(&[(
+                "xl/workbook.xml",
+                format!(r#"<workbook xmlns:r="{r}" xmlns:o="urn:other"><sheets>{sheet}</sheets></workbook>"#),
+            )])
+            .unwrap_or_default()
+        };
+        assert_eq!(tag(r#"<sheet name="A" r:id="rId1"/>"#), "");
+        assert_eq!(
+            tag(&format!(
+                r#"<sheet name="A" xmlns:rel="{r}" rel:id = "rId1"/>"#
+            )),
+            ""
+        );
+        assert!(tag(r#"<sheet r:id="rId1"/>"#).contains("has no name"));
+        for bad in [
+            r#"<sheet name="A" o:id="rId1"/>"#,
+            r#"<sheet name="A" id="rId1"/>"#,
+            r#"<sheet name="A" r:id="rId1" o:id="rId2"/>"#,
+            r#"<sheet name="A"/>"#,
+        ] {
+            assert!(tag(bad).contains("exactly one relationship id"), "{bad}");
+        }
     }
 
     #[test]
