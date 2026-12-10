@@ -1511,10 +1511,43 @@ def sheet_choices():
             data = data.replace(b"<workbook ", b'<workbook conformance="strict" ', 1)
         return data
 
-    wb = openpyxl.Workbook()
-    wb.active.title = "Births"
-    wb.active["A1"] = 7
-    save(wb, os.path.join(FIXTURES, "strict.xlsx"), strict)
+    def one_cell():
+        wb = openpyxl.Workbook()
+        wb.active.title = "Births"
+        wb.active["A1"] = 7
+        return wb
+
+    save(one_cell(), os.path.join(FIXTURES, "strict.xlsx"), strict)
+
+    # Strict, said only by its namespace, spelled with a character
+    # reference.
+    def strict_escaped(name, data):
+        data = strict(name, data)
+        if name == "xl/workbook.xml":
+            data = data.replace(b'conformance="strict" ', b"", 1)
+            data = data.replace(b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"',
+                                b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/m&#97;in"', 1)
+        return data
+
+    save(one_cell(), os.path.join(FIXTURES, "strict-escaped.xlsx"), strict_escaped)
+
+    # Transitional, though its root declares Strict's namespace for a
+    # prefix it never uses.
+    def strict_prefix(name, data):
+        if name == "xl/workbook.xml":
+            data = data.replace(b"<workbook ", b'<workbook xmlns:s="http://purl.oclc.org/ooxml/spreadsheetml/main" ', 1)
+        return data
+
+    save(one_cell(), os.path.join(FIXTURES, "strict-prefix.xlsx"), strict_prefix)
+
+    # The sheet lists a table whose relationship is not there.
+    def lost_table(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'r:id="rId1" /></tableParts>' in data
+            data = data.replace(b'r:id="rId1" /></tableParts>', b'r:id="rId9" /></tableParts>')
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-lost.xlsx"), lost_table)
 
 
 def main():

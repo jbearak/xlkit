@@ -345,14 +345,14 @@ W_STYLE <- 5L
 
 # The plan's parts, in the order src/init.c reads them (`E_*`).
 edit_parts <- function(p, mode, after = NA_character_, freeze = c(-1L, -1L), widths = NULL,
-                       merges = list()) {
+                       merges = list(), new = NA) {
   blocks <- Filter(function(b) length(b$kind) > 0, p$blocks)
   kinds <- unlist(lapply(blocks, `[[`, "kind"), use.names = FALSE)
   nums <- unlist(lapply(blocks, function(b) b$num[b$kind == W_NUMBER | b$kind == W_BOOL]), use.names = FALSE)
   strs <- unlist(lapply(blocks, function(b) b$str[b$kind == W_TEXT | b$kind == W_FORMULA]), use.names = FALSE)
   c(format_parts(p$reg), list(
     enc2utf8(c(p$sheet, after)),
-    as.integer(c(mode, freeze)),
+    as.integer(c(mode, freeze, if (is.na(new)) -1L else as.integer(new))),
     as.integer(if (is.null(widths)) integer() else seq_along(widths) - 1L),
     as.double(if (is.null(widths)) numeric() else widths),
     as.integer(unlist(lapply(merges, function(m) m$cells - 1L))),
@@ -483,6 +483,9 @@ edit_failed <- function(res, path, sheet, call) {
     "31" = c(paste0("The column names of Excel table ", dquote(part[[1]]), " would repeat ", dquote(part[[2]]),
                     " (Excel compares them ignoring case). ", nothing),
              i = "Give the data frame's columns names that differ."),
+    "35" = c(paste0(file, " has a sheet ", dquote(res$message), ", whose name differs from ", dquote(sheet),
+                    " only in case, so xlkit cannot tell whether to add a sheet. ", nothing),
+             i = "Give the sheet's name as the workbook spells it, or its number."),
     "34" = c(paste0(file, " is in Strict Open XML, and xlkit adds sheets only to workbooks in the usual form. ", nothing),
              i = "Write to one of its sheets, or save it in Excel as an Excel Workbook (.xlsx) first."),
     "33" = c(paste0(res$message, " would hold a date before 1904-01-01, which ", file,

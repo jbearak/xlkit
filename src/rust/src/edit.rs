@@ -70,6 +70,8 @@ pub enum Failure {
     /// A new sheet for a workbook in Strict Open XML, whose namespaces
     /// xlkit's new parts do not use.
     Strict,
+    /// A new sheet whose name an existing one has in another case.
+    NameClash(String),
 }
 
 impl crate::Fail for Failure {
@@ -96,6 +98,7 @@ impl crate::Fail for Failure {
             Failure::MergeHides(_) => 32,
             Failure::Before1904(_) => 33,
             Failure::Strict => 34,
+            Failure::NameClash(_) => 35,
         }
     }
 
@@ -117,7 +120,8 @@ impl crate::Fail for Failure {
             | Failure::TableOverlap(m)
             | Failure::TableNames(m)
             | Failure::MergeHides(m)
-            | Failure::Before1904(m) => m.clone(),
+            | Failure::Before1904(m)
+            | Failure::NameClash(m) => m.clone(),
             Failure::Refused(c) => c.to_string(),
             Failure::NoStyles | Failure::NoSheetData | Failure::Strict => String::new(),
         }
@@ -152,9 +156,10 @@ pub struct EditPlan<'a> {
     pub sheet: &'a str,
     /// For a new sheet: the sheet it goes after (None: the last).
     pub after: Option<&'a str>,
-    /// `[mode, freeze row, freeze column]`: mode 0 writes cells, 1
+    /// `[mode, freeze row, freeze column, new]`: mode 0 writes cells, 1
     /// replaces the sheet's cells; the frozen pane (-1 for none) is for a
-    /// new sheet.
+    /// new sheet; new is 1 when R found no such sheet, 0 when it did, -1
+    /// when it did not look.
     pub ints: &'a [i32],
     /// Column widths of a new sheet: columns and widths in characters.
     pub width_cols: &'a [i32],
@@ -789,23 +794,30 @@ fn read_tables(
     if listed.is_empty() {
         return Ok(out);
     }
-    let Some(r) = pkg.read(&rels_name(sheet_part))? else {
-        return Ok(out);
+    // Each table the sheet lists must be found, or the edit could write
+    // over a header it never saw.
+    let lost = || {
+        Failure::Corrupt(format!(
+            "{sheet_part} lists a table whose part xlkit cannot find"
+        ))
     };
+    let r = pkg.read(&rels_name(sheet_part))?.ok_or_else(lost)?;
     // Part names are compared in lower case, as Excel and calamine find
     // parts whatever their case.
     let mut targets: Vec<String> = Vec::new();
     let mut mine: HashSet<String> = HashSet::new();
+    let mut found: HashSet<String> = HashSet::new();
     for rel in rels(&r, dir_of(sheet_part)) {
         if rel.external || !rel.typ.ends_with("/table") || !listed.contains(&rel.id) {
             continue;
         }
+        found.insert(rel.id.clone());
         if mine.insert(rel.target.to_ascii_lowercase()) {
             targets.push(rel.target);
         }
     }
-    if targets.is_empty() {
-        return Ok(out);
+    if found.len() < listed.len() {
+        return Err(lost());
     }
     // Another sheet whose relationships name one of these tables, each
     // sheet's read once.
@@ -835,11 +847,9 @@ fn read_tables(
         }
     }
     for target in targets {
-        let Some(xml) = pkg.read(&target)? else {
-            continue;
-        };
+        let xml = pkg.read(&target)?.ok_or_else(lost)?;
         let Some((_, root)) = live_elements(&xml, b"table").into_iter().next() else {
-            continue;
+            return Err(lost());
         };
         let tag = tag_text(&xml, &root);
         // Read as the reader reads it (package.rs's cells()).
@@ -1190,12 +1200,17 @@ fn same_name(a: &str, b: &str) -> bool {
 /// Whether the workbook is in Strict Open XML: its root says so, or is in
 /// Strict's namespace.
 fn is_strict(wb: &[u8]) -> bool {
-    let Some((_, root)) = live_elements(wb, b"workbook").into_iter().next() else {
+    let Some((name, root)) = live_elements(wb, b"workbook").into_iter().next() else {
         return false;
     };
     let tag = tag_text(wb, &root);
+    let p = prefix(&name);
+    let decl = match p.strip_suffix(':') {
+        Some(p) => format!("xmlns:{p}"),
+        None => "xmlns".to_string(),
+    };
     attr(&tag, "conformance").is_some_and(|c| c.trim() == "strict")
-        || tag.contains("http://purl.oclc.org/ooxml/spreadsheetml/main")
+        || attr(&tag, &decl).is_some_and(|ns| ns == "http://purl.oclc.org/ooxml/spreadsheetml/main")
 }
 
 /// The sheet named `name`: the one spelled the same, or else the first
@@ -1239,7 +1254,17 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     let wb_dir = dir_of(&wb_part).to_string();
     let rel_list = rels(&wb_rels, &wb_dir);
     let sheet_list = sheets(&wb)?;
-    let target = sheet_named(&sheet_list, plan.sheet);
+    // R has decided whether the sheet is new (1) or one it has (0), with
+    // its own lower case; Rust lowers some letters otherwise ("ΟΣ" is
+    // "οσ" in R, "ος" here), so a new sheet one of these finds is
+    // refused rather than written over.
+    let target = match plan.ints.get(3).copied() {
+        Some(1) => match sheet_list.iter().find(|s| same_name(&s.name, plan.sheet)) {
+            Some(s) => return Err(Failure::NameClash(s.name.clone())),
+            None => None,
+        },
+        _ => sheet_named(&sheet_list, plan.sheet),
+    };
 
     let (sheet_part, sheet_xml, is_new) = match target {
         Some(i) => {

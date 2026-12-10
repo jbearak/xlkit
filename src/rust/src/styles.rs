@@ -391,7 +391,10 @@ impl Styles {
             Some(&id) => id,
             None => {
                 let id = self.xf_attr(xf, "numFmtId").unwrap_or(0);
-                self.xf_numfmt.insert(xf, id);
+                // A format not yet appended may be later.
+                if (xf as usize) < self.xfs.len() {
+                    self.xf_numfmt.insert(xf, id);
+                }
                 id
             }
         };
@@ -781,6 +784,10 @@ mod tests {
         let a = s.derive(1, &date);
         assert_eq!(a, 3);
         assert_eq!(s.kind(3, 45000.0), NumberKind::Date);
+        // Each format's code is classified once, however many cells ask.
+        assert_eq!(s.kind(2, 1.0), NumberKind::Date);
+        assert_eq!(s.classified.len(), 3);
+        assert_eq!(s.xf_numfmt.len(), 3);
         // The same request again reuses it.
         assert_eq!(s.derive(1, &date), 3);
         let bold = Overlay {

@@ -120,7 +120,7 @@ write_sheet <- function(x, path, sheet, at = NULL, after = NULL, header = "names
     p$added <- sh$note
     edit <- c(parts[1:4], list(
       enc2utf8(c(sh$name, after)),
-      as.integer(c(1L, parts[[6]][1:2])),
+      as.integer(c(1L, parts[[6]][1:2], sh$new)),
       as.integer(parts[[7]][c(FALSE, TRUE)]),
       parts[[8]],
       integer(),
@@ -142,7 +142,7 @@ write_sheet <- function(x, path, sheet, at = NULL, after = NULL, header = "names
             TRUE, "`x`", call)
   apply_edit_styles(p, styles$ranges)
   p$messages <- c(p$messages, percent_messages(p$blocks, function(id) format_style(p$reg, id)$format))
-  parts <- edit_parts(p, 0L, after)
+  parts <- edit_parts(p, 0L, after, new = if (where$exists) sh$new else NA)
   src <- where$full
   if (!where$exists) {
     src <- empty_workbook(sh$name, where$full, call)
