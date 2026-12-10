@@ -85,6 +85,19 @@ pub struct Book {
     style_bytes: u64,
     /// The bytes of cell formats copied so far for this workbook.
     copied: u64,
+    /// The file's size, which bounds the cells it may give (`cell_allowance`).
+    bytes: u64,
+}
+
+/// The most cells holding something that xlkit reads from a file of
+/// `bytes` bytes, over all the sheets one call reads: four for each byte,
+/// and at least a mebi-cell. A cell takes at least two bytes after
+/// compression in files that spreadsheet programs write, with or without
+/// its reference; a cell written as bare `<c><v>1</v></c>`, over and over,
+/// takes a few hundredths of a byte, so a file of a few hundred kilobytes
+/// would otherwise give tens of millions of cells and take gigabytes.
+pub(crate) fn cell_allowance(bytes: u64) -> u64 {
+    (1u64 << 20).max(bytes.saturating_mul(4))
 }
 
 /// The most bytes of cell formats, as `check_styles` counts them, that
@@ -114,6 +127,9 @@ pub fn open(path: &str) -> Result<Book, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
     let mut reader = BufReader::new(file);
     let style_bytes = check_shared_strings(&mut reader)?;
+    let bytes = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| Failure::Io(e.to_string()))?;
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| Failure::Io(e.to_string()))?;
@@ -121,6 +137,7 @@ pub fn open(path: &str) -> Result<Book, Failure> {
         wb: Xlsx::new(reader).map_err(failure)?,
         style_bytes,
         copied: 0,
+        bytes,
     })
 }
 
@@ -626,6 +643,7 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         return Err(Failure::NotWorksheet(sheet.to_string()));
     }
     book.charge_styles()?;
+    let most_cells = cell_allowance(book.bytes);
     let wb = &mut book.wb;
     let is_1904 = wb.has_1904_epoch();
     let styles = wb.worksheet_style(sheet).map_err(failure)?;
@@ -740,6 +758,11 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         r1 = r1.max(pos.0);
         c1 = c1.max(pos.1);
         cells.push((pos, stored));
+        if before.1.saturating_add(cells.len() as u64) > most_cells {
+            return Err(Failure::Corrupt(format!(
+                "its sheets up to \"{sheet}\" hold more than the {most_cells} cells xlkit reads from a file its size"
+            )));
+        }
     }
     drop(reader);
     if cells.is_empty() {

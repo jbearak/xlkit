@@ -1361,10 +1361,23 @@ fn has_formula(xml: &[u8], from: usize, to: usize) -> bool {
 
 /// Every live element with this local name: (qualified name, span).
 pub fn live_elements(xml: &[u8], local: &[u8]) -> Vec<(Vec<u8>, Span)> {
+    live_elements_at_most(xml, local, usize::MAX).unwrap_or_default()
+}
+
+/// `live_elements()`, or `None` past `most` of them: a part can repeat
+/// a short element millions of times.
+pub fn live_elements_at_most(
+    xml: &[u8],
+    local: &[u8],
+    most: usize,
+) -> Option<Vec<(Vec<u8>, Span)>> {
     let ign = Ignorable::new(xml, 0, xml.len());
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some((s, name)) = next_by_local(xml, pos, xml.len(), &ign, local) {
+        if out.len() >= most {
+            return None;
+        }
         let Some(te) = find_tag_end(xml, s, xml.len()) else {
             break;
         };
@@ -1387,7 +1400,7 @@ pub fn live_elements(xml: &[u8], local: &[u8]) -> Vec<(Vec<u8>, Span)> {
         ));
         pos = te + 1;
     }
-    out
+    Some(out)
 }
 
 /// Apply (start, end, text) splices computed against `xml`.

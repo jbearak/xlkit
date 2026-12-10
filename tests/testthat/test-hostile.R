@@ -380,3 +380,45 @@ test_that("an edit refuses a sheet whose rows lack a reference", {
   expect_error(write_cells(path, "Births", A2 = 2021), "a row has no reference \\(r\\)")
   expect_identical(readBin(path, "raw", file.size(path)), before)
 })
+
+test_that("a new number format never takes General's id", {
+  # The file's custom format has the largest id an unsigned int holds;
+  # one more used to wrap to 0, turning every General cell into a date.
+  path <- temp_copy(fixture("top-format-id.xlsx"))
+  write_cells(path, "Births", C2 = 45000, styles = list(C2 = xl_style(format = "yyyy-mm-dd")))
+  styles <- part_text(zip_parts(path), "xl/styles.xml")
+  expect_no_match(styles, '<numFmt numFmtId="0"')
+  expect_match(styles, '<numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>')
+})
+
+test_that("a new sheet never takes sheetId 0", {
+  path <- temp_copy(fixture("top-sheet-id.xlsx"))
+  quietly(write_sheet(data.frame(year = 2023), path, sheet = "Marriages"))
+  expect_match(part_text(zip_parts(path), "xl/workbook.xml"), '<sheet name="Marriages" sheetId="2"')
+})
+
+test_that("charts that repeat a formula past what their size could need are refused", {
+  path <- temp_copy(fixture("many-chart-formulas.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_cells(path, "Births", A4 = 2023),
+    "its charts up to xl/charts/chart1.xml have more than the 1048576 formulas"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("a sheet with more cells than a file its size could hold is refused", {
+  msg <- "hold more than the 1048576 cells xlkit reads from a file its size"
+  expect_error(read_xlsx(fixture("many-cells.xlsx")), msg)
+  expect_error(read_sheets(fixture("many-cells.xlsx")), msg)
+})
+
+test_that("an edit refuses a sheet whose end tags do not match", {
+  path <- temp_copy(fixture("mismatched-end.xlsx"))
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(
+    write_cells(path, "Births", C2 = 99),
+    "expected `</t>`, but `</definedName>` was found"
+  )
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})

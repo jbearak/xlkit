@@ -215,6 +215,14 @@ impl Package {
         self.lower.contains(&name.to_ascii_lowercase())
     }
 
+    /// The bytes a part takes in the file, or 0 for none.
+    fn compressed_size(&mut self, name: &str) -> u64 {
+        self.zip
+            .by_name(name)
+            .map(|f| f.compressed_size())
+            .unwrap_or(0)
+    }
+
     fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, Failure> {
         let Ok(mut f) = self.zip.by_name(name) else {
             return Ok(None);
@@ -899,12 +907,10 @@ fn rewrite_table(t: &Table) -> Vec<u8> {
                     .unwrap_or(tag.len());
                 let qname = &tag[1..qname_end];
                 let p = prefix(qname.as_bytes());
-                let mut next_id = cols
-                    .iter()
-                    .filter_map(|s| attr(&tag_text(xml, s), "id")?.trim().parse::<u32>().ok())
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                let mut ids = FreeIds::new(
+                    cols.iter()
+                        .filter_map(|s| attr(&tag_text(xml, s), "id")?.trim().parse::<u32>().ok()),
+                );
                 let mut body = String::new();
                 for (k, name) in names.iter().enumerate() {
                     match cols.get(k) {
@@ -914,10 +920,10 @@ fn rewrite_table(t: &Table) -> Vec<u8> {
                         }
                         None => {
                             body.push_str(&format!(
-                                "<{p}tableColumn id=\"{next_id}\" name=\"{}\"/>",
+                                "<{p}tableColumn id=\"{}\" name=\"{}\"/>",
+                                ids.take(),
                                 encode_attr(name)
                             ));
-                            next_id += 1;
                         }
                     }
                 }
@@ -928,6 +934,63 @@ fn rewrite_table(t: &Table) -> Vec<u8> {
         }
     }
     splice_bytes(xml, sp)
+}
+
+/// Refuse a sheet whose end tags do not match its start tags. calamine
+/// reads such a sheet without looking at end tags' names, so a stray
+/// `</sheetData>` inside a cell is passed over when it reads, but ends the
+/// sheet's data where the edit looks for it: cells written there would
+/// land elsewhere than the reader sees, or leave a file it cannot read.
+fn check_well_formed(xml: &[u8], part: &str) -> Result<(), Failure> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().check_end_names = true;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(Failure::Corrupt(format!(
+                    "its part {part} is not well-formed XML ({e}), so xlkit does not edit it"
+                )))
+            }
+        }
+    }
+}
+
+/// Ids for new sheets or table columns: one past the largest in the
+/// file, or, when that is the largest an unsigned int holds, the first
+/// free one from 1. Adding one would wrap to 0, which no sheet or column
+/// may have.
+struct FreeIds {
+    taken: HashSet<u32>,
+    next: u32,
+}
+
+impl FreeIds {
+    fn new(ids: impl Iterator<Item = u32>) -> FreeIds {
+        let taken: HashSet<u32> = ids.collect();
+        let next = taken
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or(1);
+        FreeIds { taken, next }
+    }
+
+    fn take(&mut self) -> u32 {
+        // A file holds far fewer ids than an unsigned int has values, so
+        // a free one is near.
+        while self.taken.contains(&self.next) || self.next == 0 {
+            self.next = self.next.checked_add(1).unwrap_or(1);
+        }
+        let id = self.next;
+        self.taken.insert(id);
+        self.next = id.checked_add(1).unwrap_or(1);
+        id
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -951,13 +1014,31 @@ fn chart_parts(pkg: &Package) -> Vec<String> {
         .collect()
 }
 
-/// The ranges a chart part's formulas refer to.
-fn chart(pkg: &mut Package, part: &str) -> Result<Option<Vec<ChartRef>>, Failure> {
+/// The ranges a chart part's formulas refer to. `seen` is the formulas
+/// and compressed bytes of the chart parts read before this one in the
+/// same edit, which count against one allowance: a small file could
+/// otherwise repeat a short formula millions of times over many charts,
+/// and each is kept until the edit is written.
+fn chart(
+    pkg: &mut Package,
+    part: &str,
+    seen: &mut (u64, u64),
+) -> Result<Option<Vec<ChartRef>>, Failure> {
+    let compressed = pkg.compressed_size(part);
     let Some(xml) = pkg.read(part)? else {
         return Ok(None);
     };
+    seen.1 = seen.1.saturating_add(compressed);
+    let most = crate::read::element_allowance(seen.1);
+    let left = most.saturating_sub(seen.0) as usize;
+    let Some(fs) = splice::live_elements_at_most(&xml, b"f", left) else {
+        return Err(Failure::Corrupt(format!(
+            "its charts up to {part} have more than the {most} formulas xlkit reads from parts their size"
+        )));
+    };
+    seen.0 = seen.0.saturating_add(fs.len() as u64);
     let mut refs = Vec::new();
-    for (_, s) in live_elements(&xml, b"f") {
+    for (_, s) in fs {
         let raw = String::from_utf8_lossy(&xml[s.inner_start..s.inner_end]);
         let text = splice::decode_xml(&raw);
         let Some(bang) = text.rfind('!') else {
@@ -1124,6 +1205,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             let xml = pkg
                 .read(&rel.target)?
                 .ok_or_else(|| Failure::Corrupt(format!("it has no {}", rel.target)))?;
+            check_well_formed(&xml, &rel.target)?;
             (rel.target.clone(), xml, false)
         }
         None => {
@@ -1457,8 +1539,9 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     // (chart part, piece, first row, last row) -> (sheet as written, columns).
     type Key = (String, usize, u32, u32);
     let mut mismatched: BTreeMap<Key, (String, u32, u32)> = BTreeMap::new();
+    let mut seen = (0u64, 0u64);
     for part in chart_parts(&pkg) {
-        let Some(refs) = chart(&mut pkg, &part)? else {
+        let Some(refs) = chart(&mut pkg, &part, &mut seen)? else {
             continue;
         };
         let mut sp = Vec::new();
@@ -1533,17 +1616,13 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             .map(|k| format!("rId{k}"))
             .find(|id| !ids.contains(id.as_str()))
             .unwrap_or_default();
-        let sheet_id = sheet_list
-            .iter()
-            .filter_map(|s| {
-                attr(&tag_text(&wb, &s.span), "sheetId")?
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let sheet_id = FreeIds::new(sheet_list.iter().filter_map(|s| {
+            attr(&tag_text(&wb, &s.span), "sheetId")?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        }))
+        .take();
         let after = plan
             .after
             .and_then(|a| sheet_list.iter().position(|s| same_name(&s.name, a)));
