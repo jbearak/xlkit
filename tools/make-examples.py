@@ -1434,6 +1434,130 @@ def ids_and_repeats():
     save(births_sheet(), os.path.join(FIXTURES, "mismatched-end.xlsx"), mismatched)
 
 
+def long_formats():
+    """A small workbook whose first cell format shows numbers with a
+    number format millions of characters long, which an edit writing
+    dates used to read again for every cell."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Births"
+    for row in [["year", "births"], [2021, 120], [2022, 98]]:
+        ws.append(row)
+    ws["B2"].number_format = "0.000"
+
+    def long_code(name, data):
+        if name == "xl/styles.xml":
+            assert b'formatCode="0.000"' in data
+            data = data.replace(b'formatCode="0.000"', b'formatCode="' + b"0" * 5_000_000 + b'"')
+            xfs = re.search(rb"<cellXfs[^>]*>\s*<xf ", data)
+            first = data.index(b'numFmtId="0"', xfs.end())
+            data = data[:first] + b'numFmtId="164"' + data[first + len(b'numFmtId="0"'):]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "long-format.xlsx"), long_code)
+
+
+def sheet_choices():
+    """Workbooks where an edit used to pick the wrong sheet or table
+    column, miss a table, or add a sheet in the wrong dialect: sheets
+    named apart only by a letter R lowers like another, a table column
+    whose extension holds another tableColumn, a sheet that names its
+    table through a nearer namespace declaration, and a Strict workbook."""
+    rels = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    def births_book():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        ws.add_table(Table(displayName="BirthsTable", ref="A1:B3"))
+        return wb
+
+    # R lowers "\u0130" to "i".
+    wb = openpyxl.Workbook()
+    wb.active.title = "\u0130"
+    wb.active["A1"] = 41
+    wb.create_sheet("i")["A1"] = 42
+    save(wb, os.path.join(FIXTURES, "dotted-i.xlsx"))
+
+    def column_ext(name, data):
+        if name == "xl/tables/table1.xml":
+            old = b'<tableColumn id="1" name="year" />'
+            assert old in data
+            data = data.replace(old, b'<tableColumn id="1" name="year"><extLst><ext uri="urn:registry">'
+                                b'<reg:tableColumn xmlns:reg="urn:registry" units="persons"/>'
+                                b"</ext></extLst></tableColumn>")
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-column-ext.xlsx"), column_ext)
+
+    def nearer_prefix(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            old = b'<tableParts count="1"><tablePart xmlns:r="' + rels + b'" r:id="rId1" /></tableParts>'
+            assert old in data
+            data = data.replace(old, b'<tableParts xmlns:r="' + rels + b'" count="1"><tablePart r:id="rId1" /></tableParts>')
+            data = data.replace(b"<worksheet ", b'<worksheet xmlns:r="urn:registry" ', 1)
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-nearer-prefix.xlsx"), nearer_prefix)
+
+    # Every Transitional namespace in its Strict form.
+    def strict(name, data):
+        data = data.replace(b"http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                            b"http://purl.oclc.org/ooxml/spreadsheetml/main")
+        data = data.replace(rels, b"http://purl.oclc.org/ooxml/officeDocument/relationships")
+        if name == "xl/workbook.xml":
+            data = data.replace(b"<workbook ", b'<workbook conformance="strict" ', 1)
+        return data
+
+    def one_cell():
+        wb = openpyxl.Workbook()
+        wb.active.title = "Births"
+        wb.active["A1"] = 7
+        return wb
+
+    save(one_cell(), os.path.join(FIXTURES, "strict.xlsx"), strict)
+
+    # Strict, said only by its namespace, spelled with a character
+    # reference longer than xlkit's own decoder reads.
+    def strict_escaped(name, data):
+        data = strict(name, data)
+        if name == "xl/workbook.xml":
+            data = data.replace(b'conformance="strict" ', b"", 1)
+            data = data.replace(b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"',
+                                b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/m&#x' + b"0" * 40 + b'61;in"', 1)
+        return data
+
+    save(one_cell(), os.path.join(FIXTURES, "strict-escaped.xlsx"), strict_escaped)
+
+    # Transitional, though its root declares Strict's namespace for a
+    # prefix it never uses.
+    def strict_prefix(name, data):
+        if name == "xl/workbook.xml":
+            data = data.replace(b"<workbook ", b'<workbook xmlns:s="http://purl.oclc.org/ooxml/spreadsheetml/main" ', 1)
+        return data
+
+    save(one_cell(), os.path.join(FIXTURES, "strict-prefix.xlsx"), strict_prefix)
+
+    # The sheet lists a table whose relationship is not there.
+    def lost_table(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            assert b'r:id="rId1" /></tableParts>' in data
+            data = data.replace(b'r:id="rId1" /></tableParts>', b'r:id="rId9" /></tableParts>')
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-lost.xlsx"), lost_table)
+
+    # The table part's root is not a table, though a table is inside it.
+    def wrapped_table(name, data):
+        if name == "xl/tables/table1.xml":
+            data = b"<wrapper>" + data + b"</wrapper>"
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-wrapped.xlsx"), wrapped_table)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1455,6 +1579,8 @@ def main():
     edit_encodings()
     element_counts()
     ids_and_repeats()
+    long_formats()
+    sheet_choices()
 
 
 if __name__ == "__main__":

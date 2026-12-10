@@ -119,7 +119,7 @@ write_cells <- function(path, sheet, ..., styles = NULL, merge = NULL) {
   }
   apply_edit_styles(p, c(ranges, Filter(function(m) !is.null(m$style), merges)))
   p$messages <- c(p$messages, percent_messages(p$blocks, function(id) format_style(p$reg, id)$format))
-  parts <- edit_parts(p, 0L, merges = merges)
+  parts <- edit_parts(p, 0L, merges = merges, new = if (where$exists) sh$new else NA)
   src <- where$full
   if (!where$exists) {
     src <- empty_workbook(sh$name, where$full, call)

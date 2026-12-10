@@ -7,7 +7,7 @@
 //! existing indices never move and every byte of the part outside those
 //! lists' ends and `count` attributes is copied through.
 
-use crate::format::{classify, NumberKind};
+use crate::format::{classify, Classified, NumberKind};
 use crate::splice::{
     attr_span, decode_xml, encode_attr, find_tag_end, get_attr, is_self_closing, set_attr,
     Ignorable,
@@ -78,6 +78,11 @@ pub struct Styles {
     borders: Section,
     xfs: Section,
     root_open_end: usize,
+    /// Each cell format's number format id, and each id's classified
+    /// code, as `kind` first finds them: an edit asks for every date it
+    /// writes, and a code may be megabytes long.
+    xf_numfmt: HashMap<u32, u32>,
+    classified: HashMap<u32, Classified>,
 }
 
 const BUILTIN: [(u32, &str); 28] = [
@@ -342,6 +347,8 @@ impl Styles {
             xfs: section(&xml, inner, "cellXfs")?,
             root_open_end: te + 1,
             xml,
+            xf_numfmt: HashMap::new(),
+            classified: HashMap::new(),
         })
     }
 
@@ -358,11 +365,9 @@ impl Styles {
         attr_of(raw, name)?.trim().parse().ok()
     }
 
-    /// The number format code of a cell format.
-    fn numfmt_code(&self, xf: u32) -> (u32, String) {
-        let id = self.xf_attr(xf, "numFmtId").unwrap_or(0);
-        let code = self
-            .numfmts
+    /// The code of a number format.
+    fn numfmt_code(&self, id: u32) -> String {
+        self.numfmts
             .get(&id)
             .cloned()
             .or_else(|| {
@@ -377,14 +382,27 @@ impl Styles {
                     .find(|(i, _)| *i == id)
                     .map(|(_, c)| c.to_string())
             })
-            .unwrap_or_default();
-        (id, code)
+            .unwrap_or_default()
     }
 
     /// What the cell format shows a number as.
-    pub fn kind(&self, xf: u32, v: f64) -> NumberKind {
-        let (id, code) = self.numfmt_code(xf);
-        classify(&code, Some(id)).for_value(v).kind
+    pub fn kind(&mut self, xf: u32, v: f64) -> NumberKind {
+        let id = match self.xf_numfmt.get(&xf) {
+            Some(&id) => id,
+            None => {
+                let id = self.xf_attr(xf, "numFmtId").unwrap_or(0);
+                // A format not yet appended may be later.
+                if (xf as usize) < self.xfs.len() {
+                    self.xf_numfmt.insert(xf, id);
+                }
+                id
+            }
+        };
+        if !self.classified.contains_key(&id) {
+            let c = classify(&self.numfmt_code(id), Some(id));
+            self.classified.insert(id, c);
+        }
+        self.classified[&id].for_value(v).kind
     }
 
     pub fn n_xfs(&self) -> usize {
@@ -419,6 +437,8 @@ impl Styles {
             id = id.checked_add(1).unwrap_or(164);
         }
         self.next_numfmt = id.checked_add(1).unwrap_or(164);
+        // A cell format may name this id without the file defining it.
+        self.classified.remove(&id);
         self.new_numfmts.push((id, code.to_string()));
         id
     }
@@ -764,6 +784,10 @@ mod tests {
         let a = s.derive(1, &date);
         assert_eq!(a, 3);
         assert_eq!(s.kind(3, 45000.0), NumberKind::Date);
+        // Each format's code is classified once, however many cells ask.
+        assert_eq!(s.kind(2, 1.0), NumberKind::Date);
+        assert_eq!(s.classified.len(), 3);
+        assert_eq!(s.xf_numfmt.len(), 3);
         // The same request again reuses it.
         assert_eq!(s.derive(1, &date), 3);
         let bold = Overlay {

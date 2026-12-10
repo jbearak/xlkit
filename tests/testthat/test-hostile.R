@@ -431,3 +431,68 @@ test_that("an edit refuses a sheet whose end tags do not match", {
   )
   expect_identical(readBin(path, "raw", file.size(path)), before)
 })
+
+test_that("dates written over a format millions of characters long read it once", {
+  path <- temp_copy(fixture("long-format.xlsx"))
+  # Read again for each date, the format took 4 seconds; read once, 0.2
+  # (styles.rs tests that it is read once).
+  write_cells(path, "Births", A5 = as.Date("2024-01-01") + 0:199)
+  expect_identical(read_xlsx(path, header = FALSE, range = "A5:A6")[[1]], as.Date(c("2024-01-01", "2024-01-02")))
+})
+
+test_that("a sheet chosen by number is the one written, whatever R lowers its name to", {
+  path <- temp_copy(fixture("dotted-i.xlsx"))
+  write_cells(path, 2, A2 = 88)
+  write_cells(path, "i", A3 = 89)
+  expect_identical(read_xlsx(path, sheet = 1, header = FALSE)[[1]], 41L)
+  expect_identical(read_xlsx(path, sheet = 2, header = FALSE)[[1]], c(42L, 88L, 89L))
+  # A name that matches neither as spelled, but both in lower case.
+  expect_error(write_cells(path, "I", A4 = 90), "cannot tell which of them \"I\" names")
+})
+
+test_that("a new sheet is not written over one Rust lowers to the same name", {
+  # R lowers "\u039f\u03a3" to "\u03bf\u03c3"; Rust, with a final sigma, to "\u03bf\u03c2".
+  skip_if(tolower("\u039f\u03a3") == "\u03bf\u03c2")
+  path <- temp_xlsx()
+  write_xlsx(list("\u039f\u03a3" = data.frame(births = 120L)), path)
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "\u03bf\u03c2", A1 = 1), "only in case, so xlkit cannot tell whether to add a sheet")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+})
+
+test_that("resizing a table keeps its columns, not a tableColumn in an extension", {
+  path <- temp_copy(fixture("table-column-ext.xlsx"))
+  write_sheet(data.frame(year = 2021:2023, births = c(120L, 98L, 101L)), path, sheet = "Births", at = "A1")
+  table <- part_text(zip_parts(path), "xl/tables/table1.xml")
+  expect_match(table, '<tableColumns count="2"><tableColumn id="1" name="year"><extLst>', fixed = TRUE)
+  expect_match(table, '</tableColumn><tableColumn id="2" name="births" /></tableColumns>', fixed = TRUE)
+})
+
+test_that("a table named through a nearer namespace declaration keeps its header", {
+  path <- temp_copy(fixture("table-nearer-prefix.xlsx"))
+  expect_error(write_cells(path, "Births", A1 = 88), "header row of Excel table \"BirthsTable\"")
+})
+
+test_that("a sheet that lists a table xlkit cannot find is not edited", {
+  path <- temp_copy(fixture("table-lost.xlsx"))
+  expect_error(write_cells(path, "Births", A1 = 88), "lists a table whose part xlkit cannot find")
+  path <- temp_copy(fixture("table-wrapped.xlsx"))
+  expect_error(write_cells(path, "Births", A1 = 88), "lists a table whose part xlkit cannot find")
+})
+
+test_that("no sheet is added to a Strict workbook", {
+  path <- temp_copy(fixture("strict.xlsx"))
+  expect_identical(read_xlsx(path, header = FALSE)[[1]], 7L)
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Later", A1 = 8), "is in Strict Open XML")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+  write_cells(path, "Births", A2 = 8)
+  expect_identical(read_xlsx(path, header = FALSE)[[1]], c(7L, 8L))
+  # Strict by its namespace alone, spelled with a character reference.
+  path <- temp_copy(fixture("strict-escaped.xlsx"))
+  expect_error(write_cells(path, "Later", A1 = 8), "is in Strict Open XML")
+  # A root that only declares Strict's namespace for an unused prefix.
+  path <- temp_copy(fixture("strict-prefix.xlsx"))
+  write_cells(path, "Later", A1 = 8)
+  expect_identical(read_xlsx(path, sheet = "Later", header = FALSE)[[1]], 8L)
+})
