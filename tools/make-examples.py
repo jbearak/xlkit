@@ -1520,13 +1520,13 @@ def sheet_choices():
     save(one_cell(), os.path.join(FIXTURES, "strict.xlsx"), strict)
 
     # Strict, said only by its namespace, spelled with a character
-    # reference.
+    # reference longer than xlkit's own decoder reads.
     def strict_escaped(name, data):
         data = strict(name, data)
         if name == "xl/workbook.xml":
             data = data.replace(b'conformance="strict" ', b"", 1)
             data = data.replace(b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main"',
-                                b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/m&#97;in"', 1)
+                                b'xmlns="http://purl.oclc.org/ooxml/spreadsheetml/m&#x' + b"0" * 40 + b'61;in"', 1)
         return data
 
     save(one_cell(), os.path.join(FIXTURES, "strict-escaped.xlsx"), strict_escaped)
@@ -1548,6 +1548,14 @@ def sheet_choices():
         return data
 
     save(births_book(), os.path.join(FIXTURES, "table-lost.xlsx"), lost_table)
+
+    # The table part's root is not a table, though a table is inside it.
+    def wrapped_table(name, data):
+        if name == "xl/tables/table1.xml":
+            data = b"<wrapper>" + data + b"</wrapper>"
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-wrapped.xlsx"), wrapped_table)
 
 
 def main():

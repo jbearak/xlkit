@@ -848,7 +848,12 @@ fn read_tables(
     }
     for target in targets {
         let xml = pkg.read(&target)?.ok_or_else(lost)?;
-        let Some((_, root)) = live_elements(&xml, b"table").into_iter().next() else {
+        // The part's root, not a `table` inside some other element.
+        let Some((_, root)) = live_elements(&xml, b"table")
+            .into_iter()
+            .next()
+            .filter(|(_, s)| first_element(&xml) == Some(s.start))
+        else {
             return Err(lost());
         };
         let tag = tag_text(&xml, &root);
@@ -1209,8 +1214,25 @@ fn is_strict(wb: &[u8]) -> bool {
         Some(p) => format!("xmlns:{p}"),
         None => "xmlns".to_string(),
     };
-    attr(&tag, "conformance").is_some_and(|c| c.trim() == "strict")
-        || attr(&tag, &decl).is_some_and(|ns| ns == "http://purl.oclc.org/ooxml/spreadsheetml/main")
+    if attr(&tag, "conformance").is_some_and(|c| c.trim() == "strict") {
+        return true;
+    }
+    // The namespace as the XML parser reads it, whatever references spell
+    // it; one it cannot read counts as Strict, so no sheet is added.
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(&tag);
+    let (Ok(Event::Start(e)) | Ok(Event::Empty(e))) = reader.read_event() else {
+        return true;
+    };
+    e.attributes().any(|a| match a {
+        Ok(a) if a.key.as_ref() == decl.as_str() => a
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_or(true, |ns| {
+                ns == "http://purl.oclc.org/ooxml/spreadsheetml/main"
+            }),
+        Ok(_) => false,
+        Err(_) => true,
+    })
 }
 
 /// The sheet named `name`: the one spelled the same, or else the first
@@ -1263,6 +1285,13 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             Some(s) => return Err(Failure::NameClash(s.name.clone())),
             None => None,
         },
+        // R named a sheet the workbook has, as the workbook spells it.
+        Some(0) => Some(
+            sheet_list
+                .iter()
+                .position(|s| s.name.as_str() == plan.sheet)
+                .ok_or_else(|| Failure::Corrupt(format!("it has no sheet \"{}\"", plan.sheet)))?,
+        ),
         _ => sheet_named(&sheet_list, plan.sheet),
     };
 

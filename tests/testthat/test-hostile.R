@@ -476,6 +476,8 @@ test_that("a table named through a nearer namespace declaration keeps its header
 test_that("a sheet that lists a table xlkit cannot find is not edited", {
   path <- temp_copy(fixture("table-lost.xlsx"))
   expect_error(write_cells(path, "Births", A1 = 88), "lists a table whose part xlkit cannot find")
+  path <- temp_copy(fixture("table-wrapped.xlsx"))
+  expect_error(write_cells(path, "Births", A1 = 88), "lists a table whose part xlkit cannot find")
 })
 
 test_that("no sheet is added to a Strict workbook", {
