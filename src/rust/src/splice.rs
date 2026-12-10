@@ -1390,6 +1390,54 @@ pub fn live_elements(xml: &[u8], local: &[u8]) -> Vec<(Vec<u8>, Span)> {
     out
 }
 
+/// Why `flat_elements()` gave up.
+#[derive(Debug, PartialEq)]
+pub enum NotFlat {
+    /// More than the most asked for.
+    TooMany,
+    /// One inside another, found as it opens.
+    Nested,
+}
+
+/// The live elements with this local name, none inside another, and no
+/// more than `most` of them, in one pass: `live_elements()` looks for
+/// each one's end from its start, so thousands nested in one another
+/// would each search past the rest.
+pub fn flat_elements(xml: &[u8], local: &[u8], most: usize) -> Result<Vec<Span>, NotFlat> {
+    let ign = Ignorable::new(xml, 0, xml.len());
+    let mut out = Vec::new();
+    let mut next = next_by_local(xml, 0, xml.len(), &ign, local);
+    while let Some((s, name)) = next {
+        if out.len() >= most {
+            return Err(NotFlat::TooMany);
+        }
+        let Some(te) = find_tag_end(xml, s, xml.len()) else {
+            break;
+        };
+        next = next_by_local(xml, te + 1, xml.len(), &ign, local);
+        if is_self_closing(xml, s, te) {
+            out.push(Span::empty(s, te + 1));
+            continue;
+        }
+        // Its end is looked for only up to the next one's start, so each
+        // stretch of the part is searched once.
+        let to = next.as_ref().map_or(xml.len(), |(n, _)| *n);
+        let Some((close, after)) = end_tag_after(xml, &name, te + 1, &ign, to) else {
+            if next.is_some() {
+                return Err(NotFlat::Nested);
+            }
+            break;
+        };
+        out.push(Span {
+            start: s,
+            end: after,
+            inner_start: te + 1,
+            inner_end: close,
+        });
+    }
+    Ok(out)
+}
+
 /// Apply (start, end, text) splices computed against `xml`.
 pub fn splice_bytes(xml: &[u8], splices: Vec<(usize, usize, String)>) -> Vec<u8> {
     apply(
@@ -2188,6 +2236,20 @@ pub fn filled_cells(xml: &[u8], want: [u32; 4]) -> Result<Vec<(u32, u32)>, Splic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_elements_refuse_nesting_and_too_many() {
+        let xml = b"<c:s><c:f>A!$A$1</c:f><c:f/><c:f>B!$B$2</c:f></c:s>";
+        let fs = flat_elements(xml, b"f", 3).unwrap();
+        assert_eq!(fs.len(), 3);
+        assert_eq!(&xml[fs[2].inner_start..fs[2].inner_end], b"B!$B$2");
+        assert_eq!(flat_elements(xml, b"f", 2), Err(NotFlat::TooMany));
+        let nested = b"<c:s><c:f><c:f>A!$A$1</c:f></c:f></c:s>";
+        assert_eq!(flat_elements(nested, b"f", 10), Err(NotFlat::Nested));
+        // Many opened and never closed are refused at the first.
+        let open = [b"<c:s>".as_slice(), &b"<c:f>".repeat(100_000)].concat();
+        assert_eq!(flat_elements(&open, b"f", usize::MAX), Err(NotFlat::Nested));
+    }
 
     #[test]
     fn colons_in_cell_text_are_scanned_once() {

@@ -85,6 +85,21 @@ pub struct Book {
     style_bytes: u64,
     /// The bytes of cell formats copied so far for this workbook.
     copied: u64,
+    /// The file's size, which bounds the cells it may give (`cell_allowance`).
+    bytes: u64,
+}
+
+/// The most cells holding something that xlkit reads from a file of
+/// `bytes` bytes, over all the sheets one call reads, each counted as
+/// often as the file gives it: four for each byte, and at least a
+/// mebi-cell. Cells with references, as spreadsheet programs write them,
+/// took 2.6 to 5 bytes each after compression when measured with xlkit's
+/// writer and zlib; a cell written as bare `<c><v>1</v></c>`, over and
+/// over, takes a few hundredths of a byte, so a file of a few hundred
+/// kilobytes would otherwise give tens of millions of cells and take
+/// gigabytes.
+pub(crate) fn cell_allowance(bytes: u64) -> u64 {
+    (1u64 << 20).max(bytes.saturating_mul(4))
 }
 
 /// The most bytes of cell formats, as `check_styles` counts them, that
@@ -114,6 +129,9 @@ pub fn open(path: &str) -> Result<Book, Failure> {
     let file = File::open(path).map_err(|e| Failure::Io(e.to_string()))?;
     let mut reader = BufReader::new(file);
     let style_bytes = check_shared_strings(&mut reader)?;
+    let bytes = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| Failure::Io(e.to_string()))?;
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| Failure::Io(e.to_string()))?;
@@ -121,6 +139,7 @@ pub fn open(path: &str) -> Result<Book, Failure> {
         wb: Xlsx::new(reader).map_err(failure)?,
         style_bytes,
         copied: 0,
+        bytes,
     })
 }
 
@@ -604,17 +623,21 @@ pub struct Grid {
     pub merged: Vec<[i32; 4]>,
     /// How many cells of the grid the file gives, each counted once.
     pub filled: u64,
+    /// How many cells holding something the file gives, each as often as
+    /// it is given: what `cell_allowance()` counts.
+    pub records: u64,
 }
 
-/// `before` is the cells spanned and filled by the sheets read before
+/// `before` is the cells spanned, filled and given (`Grid::records`) by
+/// the sheets read before
 /// this one in the same call (`read_sheets()`), which count against the
 /// same allowance: a workbook of many sheets, each just sparse enough to
 /// pass on its own, would otherwise take time and memory without bound.
-pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
+pub fn read_sheet(path: &str, sheet: &str, before: (u64, u64, u64)) -> Result<Grid, Failure> {
     with_workbook(path, |b| read_sheet_of(b, sheet, before))
 }
 
-fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Grid, Failure> {
+fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64, u64)) -> Result<Grid, Failure> {
     let meta = book
         .wb
         .sheets_metadata()
@@ -626,9 +649,9 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         return Err(Failure::NotWorksheet(sheet.to_string()));
     }
     book.charge_styles()?;
+    let most_cells = cell_allowance(book.bytes);
     let wb = &mut book.wb;
     let is_1904 = wb.has_1904_epoch();
-    let styles = wb.worksheet_style(sheet).map_err(failure)?;
     let merged = wb.merge_cells_by_sheet_name(sheet).map_err(failure)?;
     // calamine keeps no more than 16 bytes for each; xlkit and R take
     // far more.
@@ -652,6 +675,7 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         texts: Vec::new(),
         text_ids: Vec::new(),
         filled: 0,
+        records: 0,
         merged: merged
             .iter()
             .map(|d| {
@@ -675,11 +699,15 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
     let mut ids: HashMap<String, i32> = HashMap::from([(String::new(), 0)]);
     let (mut r0, mut c0, mut r1, mut c1) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut reader = wb.worksheet_cells_reader(sheet).map_err(failure)?;
+    // Each cell's format is read with its value, in one pass: calamine's
+    // worksheet_style() would first hold every styled cell of the sheet,
+    // before the cells could be counted against `cell_allowance()`.
+    let palette = reader.styles().to_vec();
     // A shared string's id, by where calamine keeps the string (-1 for
     // one that is only spaces): a string shown in a million cells is
     // copied, checked and hashed once, not once per cell.
     let mut shared: HashMap<(usize, usize), i32> = HashMap::new();
-    while let Some(cell) = reader.next_cell().map_err(failure)? {
+    while let Some((cell, style_id)) = reader.next_cell_with_style_id().map_err(failure)? {
         let pos = cell.get_position();
         // Past Excel's last row or column: a cell without a reference
         // goes after the one before it, so a few kilobytes could give a
@@ -704,7 +732,7 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
                 let (kind, pad, number, text) = convert(
                     &value,
                     |v| {
-                        let style = styles.get(pos).and_then(|s| s.number_format.as_ref());
+                        let style = palette.get(style_id).and_then(|s| s.number_format.as_ref());
                         match style {
                             Some(nf) => cache
                                 .entry((nf.format_code.clone(), nf.format_id))
@@ -740,6 +768,11 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         r1 = r1.max(pos.0);
         c1 = c1.max(pos.1);
         cells.push((pos, stored));
+        if before.2.saturating_add(cells.len() as u64) > most_cells {
+            return Err(Failure::Corrupt(format!(
+                "its sheets up to \"{sheet}\" hold more than the {most_cells} cells xlkit reads from a file its size"
+            )));
+        }
     }
     drop(reader);
     if cells.is_empty() {
@@ -767,6 +800,7 @@ fn read_sheet_of(book: &mut Book, sheet: &str, before: (u64, u64)) -> Result<Gri
         )));
     }
     grid.filled = filled;
+    grid.records = cells.len() as u64;
     let n = n as usize;
     grid.first_row = r0 as i32 + 1;
     grid.first_col = c0 as i32 + 1;
@@ -1012,7 +1046,7 @@ mod tests {
 
     #[test]
     fn reads_cells_with_excel_coordinates() {
-        let grid = read_sheet(&fixture("edge.xlsx"), "Ranges", (0, 0)).unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Ranges", (0, 0, 0)).unwrap();
         // Data in B3:D8 and a stray value in F10.
         assert_eq!(
             (grid.first_row, grid.first_col, grid.nrow, grid.ncol),
@@ -1027,11 +1061,11 @@ mod tests {
     #[test]
     fn chart_sheets_and_missing_sheets_fail() {
         assert!(matches!(
-            read_sheet(&fixture("edge.xlsx"), "Plot", (0, 0)),
+            read_sheet(&fixture("edge.xlsx"), "Plot", (0, 0, 0)),
             Err(Failure::NotWorksheet(_))
         ));
         assert!(matches!(
-            read_sheet(&fixture("edge.xlsx"), "Nope", (0, 0)),
+            read_sheet(&fixture("edge.xlsx"), "Nope", (0, 0, 0)),
             Err(Failure::NoSheet(_))
         ));
         let info = info(&fixture("edge.xlsx")).unwrap();
@@ -1041,7 +1075,7 @@ mod tests {
 
     #[test]
     fn errors_and_formats() {
-        let grid = read_sheet(&fixture("edge.xlsx"), "Errors", (0, 0)).unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Errors", (0, 0, 0)).unwrap();
         let texts: Vec<&str> = grid.text_ids[1..8]
             .iter()
             .map(|&i| grid.texts[i as usize].as_str())
@@ -1052,7 +1086,7 @@ mod tests {
         );
         assert!(grid.kinds[1..8].iter().all(|&k| k == ERROR));
 
-        let grid = read_sheet(&fixture("edge.xlsx"), "Formats", (0, 0)).unwrap();
+        let grid = read_sheet(&fixture("edge.xlsx"), "Formats", (0, 0, 0)).unwrap();
         // Row 2 holds the values; columns in the order the fixture writes them.
         let kind = |col: usize| grid.kinds[col * 2 + 1];
         assert_eq!(kind(0), NumberKind::Number as u8); // 0.0%

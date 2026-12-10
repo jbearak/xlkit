@@ -106,11 +106,13 @@ workbook_names <- function(path, call) {
 # One sheet's used cells. Cells are column-major from (r0, c0); `kind`
 # is 0 empty, 1 number, 2 date, 3 date-time, 4 time, 5 duration,
 # 6 logical, 7 text, 8 Excel error. `seen`, when given, is an
-# environment that keeps the cells spanned (`area`) and filled by the
+# environment that keeps the cells spanned (`area`), filled (each place
+# once) and given (`records`, each as often as the file gives it) by the
 # sheets read so far in one call; Rust refuses a sheet that leaves them
-# too sparse together, as it does one sheet alone.
+# too sparse together, as it does one sheet alone, or that gives more
+# cells together than a file its size could need.
 read_grid <- function(path, sheet, call, seen = NULL) {
-  before <- if (is.null(seen)) "0 0" else sprintf("%.0f %.0f", seen$area, seen$filled)
+  before <- if (is.null(seen)) "0 0 0" else sprintf("%.0f %.0f %.0f", seen$area, seen$filled, seen$records)
   res <- .Call(C_xl_read, enc2utf8(path), enc2utf8(sheet), before)
   if (!is.null(res$status)) rust_failed(res, path, call, sheet)
   ints <- res$ints
@@ -120,6 +122,7 @@ read_grid <- function(path, sheet, call, seen = NULL) {
   if (!is.null(seen)) {
     seen$area <- seen$area + as.double(nrow) * ncol
     seen$filled <- seen$filled + ints[[7]]
+    seen$records <- seen$records + res$doubles[[n + 1]]
   }
   n_merged <- ints[[6]]
   merged <- matrix(ints[7 + seq_len(4 * n_merged)], ncol = 4, byrow = TRUE,
@@ -130,7 +133,7 @@ read_grid <- function(path, sheet, call, seen = NULL) {
     is_1904 = ints[[5]] == 1L,
     kind = bytes[seq_len(n)],
     pad = bytes[n + seq_len(n)],
-    num = res$doubles,
+    num = res$doubles[seq_len(n)],
     # Each distinct text comes once, and each cell says which it holds.
     text = res$strings[ints[7 + 4 * n_merged + seq_len(n)] + 1L],
     merged = merged

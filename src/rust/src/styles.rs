@@ -320,7 +320,16 @@ impl Styles {
                 }
             }
         }
-        let next_numfmt = numfmts.keys().copied().max().unwrap_or(0).max(163) + 1;
+        // Past the last id a file can hold, the search below wraps to the
+        // first custom id (164) rather than to 0, which is General.
+        let next_numfmt = numfmts
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(163)
+            .checked_add(1)
+            .unwrap_or(164);
         Some(Styles {
             prefix: prefix_of(&qname),
             numfmts,
@@ -397,8 +406,19 @@ impl Styles {
         if let Some((id, _)) = self.new_numfmts.iter().find(|(_, c)| c == code) {
             return *id;
         }
-        let id = self.next_numfmt;
-        self.next_numfmt += 1;
+        // The first id not taken, from the last one given: ids below 164
+        // are Excel's own formats, so a file whose custom ids reach the
+        // largest an unsigned int holds would otherwise wrap to 0 and turn
+        // every General cell into this format. A file holds no more than
+        // `element_allowance()` formats, so a free id is near.
+        let taken = |id: u32, s: &Self| {
+            s.numfmts.contains_key(&id) || s.new_numfmts.iter().any(|(i, _)| *i == id)
+        };
+        let mut id = self.next_numfmt;
+        while taken(id, self) {
+            id = id.checked_add(1).unwrap_or(164);
+        }
+        self.next_numfmt = id.checked_add(1).unwrap_or(164);
         self.new_numfmts.push((id, code.to_string()));
         id
     }
@@ -757,6 +777,22 @@ mod tests {
         assert!(out.contains("<font><sz val=\"11\"/><name val=\"Calibri\"/><scheme val=\"minor\"/><b/></font></fonts>"));
         assert!(out.contains("<xf numFmtId=\"165\" fontId=\"0\" fillId=\"1\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"));
         assert!(out.contains("<cellXfs count=\"5\">"));
+    }
+
+    #[test]
+    fn a_new_format_never_wraps_to_general() {
+        // Custom ids at the top of the range: the next must not be 0.
+        let xml = XML.replacen(
+            "</numFmts>",
+            "<numFmt numFmtId=\"4294967294\" formatCode=\"x\"/><numFmt numFmtId=\"165\" formatCode=\"y\"/></numFmts>",
+            1,
+        );
+        let mut s = Styles::parse(xml.into_bytes()).unwrap();
+        let ids: Vec<u32> = ["yyyy-mm-dd", "0.0%", "#,##0.000"]
+            .iter()
+            .map(|code| s.numfmt_id(code))
+            .collect();
+        assert_eq!(ids, vec![4294967295, 166, 167]);
     }
 
     #[test]

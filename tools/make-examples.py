@@ -1307,6 +1307,133 @@ def element_counts():
                     b'<row/><row r="3"><c r="A3"><v>2022</v></c></row></sheetData>'))
 
 
+def ids_and_repeats():
+    """Small workbooks whose ids are the largest an unsigned int holds,
+    whose chart repeats a formula or whose sheet repeats a cell past what
+    a file their size could need, and a sheet whose end tags do not
+    match."""
+    many = (1 << 20) + 1000
+    sheet = "xl/worksheets/sheet1.xml"
+
+    def births_sheet():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        return wb
+
+    def sheet_data(body):
+        def change(name, data):
+            if name == sheet:
+                data = re.sub(rb"<sheetData>.*</sheetData>", body, data, flags=re.S)
+            return data
+        return change
+
+    # The custom format's id is the largest; one more would be 0, General.
+    wb = births_sheet()
+    wb["Births"]["B2"].number_format = "0.000"
+
+    def top_format(name, data):
+        if name == "xl/styles.xml":
+            assert b'numFmtId="164"' in data
+            data = data.replace(b'numFmtId="164"', b'numFmtId="4294967295"')
+        return data
+
+    save(wb, os.path.join(FIXTURES, "top-format-id.xlsx"), top_format)
+
+    wb = births_sheet()
+    wb.create_sheet("Deaths")
+
+    def top_sheet(name, data):
+        if name == "xl/workbook.xml":
+            assert b'sheetId="2"' in data
+            data = data.replace(b'sheetId="2"', b'sheetId="4294967295"', 1)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "top-sheet-id.xlsx"), top_sheet)
+
+    wb = births_sheet()
+    chart = BarChart()
+    chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
+    wb["Births"].add_chart(chart, "D2")
+
+    def formulas(name, data):
+        if name == "xl/charts/chart1.xml":
+            close = re.search(rb"</(\w+:)?chartSpace>", data)
+            f = b"<c:f>Births!$B$2:$B$3</c:f>"
+            data = data[:close.start()] + f * many + data[close.start():]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "many-chart-formulas.xlsx"), formulas)
+
+    # Two charts, each under the allowance alone and over it together.
+    wb = births_sheet()
+    for at in ["D2", "D20"]:
+        chart = BarChart()
+        chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
+        wb["Births"].add_chart(chart, at)
+
+    def split_formulas(name, data):
+        if name in ("xl/charts/chart1.xml", "xl/charts/chart2.xml"):
+            close = re.search(rb"</(\w+:)?chartSpace>", data)
+            f = b"<c:f>Births!$B$2:$B$3</c:f>"
+            data = data[:close.start()] + f * (many // 2 + 1000) + data[close.start():]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "split-chart-formulas.xlsx"), split_formulas)
+
+    # A hundred thousand formulas, each inside the one before: each would
+    # look for its end past the rest and copy the text they all hold.
+    wb = births_sheet()
+    chart = BarChart()
+    chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
+    wb["Births"].add_chart(chart, "D2")
+
+    def nested(name, data):
+        if name == "xl/charts/chart1.xml":
+            close = re.search(rb"</(\w+:)?chartSpace>", data)
+            f = b"<c:f>" * 100000 + b"Births!$B$2:$B$3" + b"</c:f>" * 100000
+            data = data[:close.start()] + f + data[close.start():]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "nested-chart-formula.xlsx"), nested)
+
+    # Cells without references, each after the one before: a few
+    # kilobytes give more than a million.
+    row = b"<row>" + b"<c><v>1</v></c>" * 1024 + b"</row>"
+
+    save(births_sheet(), os.path.join(FIXTURES, "many-cells.xlsx"),
+         sheet_data(b"<sheetData>" + row * 1100 + b"</sheetData>"))
+
+    # Two sheets that each give one cell over and over: each is under the
+    # allowance alone, and over it together, though they fill one place.
+    again = (b'<sheetData><row r="1">' + b'<c r="A1"><v>1</v></c>' * (many // 2 + 1000)
+             + b"</row></sheetData>")
+    wb = births_sheet()
+    wb.create_sheet("Deaths")["A1"] = 1
+
+    def repeated(name, data):
+        if name in (sheet, "xl/worksheets/sheet2.xml"):
+            data = re.sub(rb"<sheetData>.*</sheetData>", again, data, flags=re.S)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "repeated-cells.xlsx"), repeated)
+
+    # calamine ignores end tags' names, so it reads B2 as running on into
+    # the cells after it; the edit would write where the reader does not
+    # look.
+    def text(ref, value, end=b"</t>"):
+        return b'<c r="' + ref + b'" t="inlineStr"><is><t>' + value + end + b"</is></c>"
+
+    mismatched = sheet_data(
+        b'<sheetData><row r="1">' + text(b"A1", b"year") + text(b"B1", b"region") + text(b"C1", b"births")
+        + b'</row><row r="2"><c r="A2"><v>2021</v></c>' + text(b"B2", b"North", b"</definedName>")
+        + b'<c r="C2"><v>120</v></c></row><row r="3"><c r="A3"><v>2022</v></c>' + text(b"B3", b"South")
+        + b'<c r="C3"><v>98</v></c></row></sheetData>')
+    save(births_sheet(), os.path.join(FIXTURES, "mismatched-end.xlsx"), mismatched)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1327,6 +1454,7 @@ def main():
     edit_tables()
     edit_encodings()
     element_counts()
+    ids_and_repeats()
 
 
 if __name__ == "__main__":
