@@ -80,7 +80,8 @@ write_cells(
   C4 = 1250,
   C5 = as.Date("2024-12-31"),
   B2 = "Results for 2024",
-  styles = list(B2 = xl_style(bold = TRUE, font = "Calibri", size = 14, align = "center")),
+  styles = list(C5 = xl_style(format = "yyyy-mm-dd"),
+                B2 = xl_style(bold = TRUE, font = "Calibri", size = 14, align = "center")),
   merge = "B2:F2"
 )
 ```
@@ -91,16 +92,13 @@ or beside the value, with `xl_cell()`:
 write_cells(
   "results.xlsx", sheet = "Cover",
   C4 = 1250,
-  C5 = as.Date("2024-12-31"),
+  C5 = xl_cell(as.Date("2024-12-31"), format = "yyyy-mm-dd"),
   B2 = xl_cell("Results for 2024", bold = TRUE, font = "Calibri", size = 14, align = "center"),
   merge = "B2:F2"
 )
 ```
 
-Both calls write the same workbook. A merged range shows its top-left
-cell's style, so `hcenter` on B2:F2 becomes `align = "center"` on B2.
-Either call can run again, because `write_cells()` leaves alone a range
-the sheet already merges exactly.
+Both calls write the same workbook.
 
 | Stata | xlkit, inside `write_cells(path, sheet, ...)` |
 |---|---|
@@ -128,13 +126,6 @@ tables. Write the table as a data frame first, then put it at a cell:
 Stata counts dates in days from 1 January 1960 and Excel from
 30 December 1899, so a do-file that puts a date into a cell subtracts
 `td(30dec1899)`. An R `Date` needs nothing: `write_cells()` converts it.
-
-The `nformat()` on C5 has no counterpart above. A date written into a
-cell that already shows dates keeps that cell's format, such as the
-`d mmm yyyy` of C5 in `xlkit_example("template.xlsx")`. A new cell, or
-one whose format does not show dates, gets `yyyy-mm-dd`. To set the
-format anyway, give it with the value:
-`C5 = xl_cell(as.Date("2024-12-31"), format = "yyyy-mm-dd")`.
 
 ## Files that Excel has open
 
