@@ -2,10 +2,8 @@
 
 xlkit is an R package that reads and writes Excel `.xlsx` workbooks. It
 gives each `import excel`, `export excel` and `putexcel` line of a
-do-file translated to R one line of R, next to datakit's `:=` and
-`read_fixed_width` and dtaparser's `read_dta` and `save_dta`. Plans live
-in `docs/plans/`, decisions in `docs/adr/`, the words we use in
-`CONTEXT.md`.
+do-file translated to R one line of R. Plans live in `docs/plans/`,
+decisions in `docs/adr/`, the words we use in `CONTEXT.md`.
 
 ## Rules that override everything else
 
@@ -27,13 +25,6 @@ in `docs/plans/`, decisions in `docs/adr/`, the words we use in
   license allows, with credit.
 - If you think another project has a bug, never file an issue, pull
   request or comment there without the user's approval of that report.
-
-## Other repositories
-
-- dta-parser holds dtaparser and datakit, the R packages xlkit sits
-  next to. table-viewer reads and edits `.xlsx` files in TypeScript, and
-  its `conformance/` corpus fixes what a surgical worksheet edit must
-  produce. Read both to learn from them; never push to them.
 
 ## Publishing
 
