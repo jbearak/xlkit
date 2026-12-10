@@ -402,15 +402,24 @@ test_that("charts that repeat a formula past what their size could need are refu
   before <- readBin(path, "raw", file.size(path))
   expect_error(
     write_cells(path, "Births", A4 = 2023),
-    "its charts up to xl/charts/chart1.xml have more than the 1048576 formulas"
+    "its charts have more than the 1048576 formulas"
   )
   expect_identical(readBin(path, "raw", file.size(path)), before)
+  # Two charts, each under the allowance and over it together.
+  path <- temp_copy(fixture("split-chart-formulas.xlsx"))
+  expect_error(write_cells(path, "Births", A4 = 2023), "its charts have more than the 1048576 formulas")
+  path <- temp_copy(fixture("nested-chart-formula.xlsx"))
+  expect_error(write_cells(path, "Births", A4 = 2023), "xl/charts/chart1.xml has a formula inside a formula")
 })
 
 test_that("a sheet with more cells than a file its size could hold is refused", {
   msg <- "hold more than the 1048576 cells xlkit reads from a file its size"
   expect_error(read_xlsx(fixture("many-cells.xlsx")), msg)
   expect_error(read_sheets(fixture("many-cells.xlsx")), msg)
+  # Each sheet gives one cell over and over: under the allowance alone,
+  # over it together.
+  expect_identical(bare(read_xlsx(fixture("repeated-cells.xlsx"), sheet = "Deaths", header = FALSE))[[1]], 1L)
+  expect_error(read_sheets(fixture("repeated-cells.xlsx")), 'its sheets up to "Deaths" hold more than the 1048576 cells')
 })
 
 test_that("an edit refuses a sheet whose end tags do not match", {

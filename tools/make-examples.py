@@ -1367,12 +1367,57 @@ def ids_and_repeats():
 
     save(wb, os.path.join(FIXTURES, "many-chart-formulas.xlsx"), formulas)
 
+    # Two charts, each under the allowance alone and over it together.
+    wb = births_sheet()
+    for at in ["D2", "D20"]:
+        chart = BarChart()
+        chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
+        wb["Births"].add_chart(chart, at)
+
+    def split_formulas(name, data):
+        if name in ("xl/charts/chart1.xml", "xl/charts/chart2.xml"):
+            close = re.search(rb"</(\w+:)?chartSpace>", data)
+            f = b"<c:f>Births!$B$2:$B$3</c:f>"
+            data = data[:close.start()] + f * (many // 2 + 1000) + data[close.start():]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "split-chart-formulas.xlsx"), split_formulas)
+
+    # A formula inside a formula: each would copy the text both hold.
+    wb = births_sheet()
+    chart = BarChart()
+    chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
+    wb["Births"].add_chart(chart, "D2")
+
+    def nested(name, data):
+        if name == "xl/charts/chart1.xml":
+            close = re.search(rb"</(\w+:)?chartSpace>", data)
+            f = b"<c:f><c:f>Births!$B$2:$B$3</c:f></c:f>"
+            data = data[:close.start()] + f + data[close.start():]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "nested-chart-formula.xlsx"), nested)
+
     # Cells without references, each after the one before: a few
     # kilobytes give more than a million.
     row = b"<row>" + b"<c><v>1</v></c>" * 1024 + b"</row>"
 
     save(births_sheet(), os.path.join(FIXTURES, "many-cells.xlsx"),
          sheet_data(b"<sheetData>" + row * 1100 + b"</sheetData>"))
+
+    # Two sheets that each give one cell over and over: each is under the
+    # allowance alone, and over it together, though they fill one place.
+    again = (b'<sheetData><row r="1">' + b'<c r="A1"><v>1</v></c>' * (many // 2 + 1000)
+             + b"</row></sheetData>")
+    wb = births_sheet()
+    wb.create_sheet("Deaths")["A1"] = 1
+
+    def repeated(name, data):
+        if name in (sheet, "xl/worksheets/sheet2.xml"):
+            data = re.sub(rb"<sheetData>.*</sheetData>", again, data, flags=re.S)
+        return data
+
+    save(wb, os.path.join(FIXTURES, "repeated-cells.xlsx"), repeated)
 
     # calamine ignores end tags' names, so it reads B2 as running on into
     # the cells after it; the edit would write where the reader does not

@@ -1014,29 +1014,33 @@ fn chart_parts(pkg: &Package) -> Vec<String> {
         .collect()
 }
 
-/// The ranges a chart part's formulas refer to. `seen` is the formulas
-/// and compressed bytes of the chart parts read before this one in the
-/// same edit, which count against one allowance: a small file could
+/// The ranges a chart part's formulas refer to. `left` is how many more
+/// formulas the edit reads from its charts, which together are allowed
+/// `element_allowance()` of their compressed bytes: a small file could
 /// otherwise repeat a short formula millions of times over many charts,
 /// and each is kept until the edit is written.
 fn chart(
     pkg: &mut Package,
     part: &str,
-    seen: &mut (u64, u64),
+    left: &mut u64,
+    most: u64,
 ) -> Result<Option<Vec<ChartRef>>, Failure> {
-    let compressed = pkg.compressed_size(part);
     let Some(xml) = pkg.read(part)? else {
         return Ok(None);
     };
-    seen.1 = seen.1.saturating_add(compressed);
-    let most = crate::read::element_allowance(seen.1);
-    let left = most.saturating_sub(seen.0) as usize;
-    let Some(fs) = splice::live_elements_at_most(&xml, b"f", left) else {
+    let Some(fs) = splice::live_elements_at_most(&xml, b"f", *left as usize) else {
         return Err(Failure::Corrupt(format!(
-            "its charts up to {part} have more than the {most} formulas xlkit reads from parts their size"
+            "its charts have more than the {most} formulas xlkit reads from parts their size"
         )));
     };
-    seen.0 = seen.0.saturating_add(fs.len() as u64);
+    *left -= fs.len() as u64;
+    // A formula inside another would be read, and its text copied, once
+    // for each formula around it.
+    if fs.windows(2).any(|w| w[1].1.start < w[0].1.end) {
+        return Err(Failure::Corrupt(format!(
+            "its part {part} has a formula inside a formula"
+        )));
+    }
     let mut refs = Vec::new();
     for (_, s) in fs {
         let raw = String::from_utf8_lossy(&xml[s.inner_start..s.inner_end]);
@@ -1539,9 +1543,16 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     // (chart part, piece, first row, last row) -> (sheet as written, columns).
     type Key = (String, usize, u32, u32);
     let mut mismatched: BTreeMap<Key, (String, u32, u32)> = BTreeMap::new();
-    let mut seen = (0u64, 0u64);
-    for part in chart_parts(&pkg) {
-        let Some(refs) = chart(&mut pkg, &part, &mut seen)? else {
+    let charts = chart_parts(&pkg);
+    let most = crate::read::element_allowance(
+        charts
+            .iter()
+            .map(|p| pkg.compressed_size(p))
+            .fold(0u64, u64::saturating_add),
+    );
+    let mut left = most;
+    for part in charts {
+        let Some(refs) = chart(&mut pkg, &part, &mut left, most)? else {
             continue;
         };
         let mut sp = Vec::new();
@@ -1981,6 +1992,15 @@ fn write_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_ids_never_wrap_to_zero() {
+        let mut ids = FreeIds::new([1, u32::MAX].into_iter());
+        assert_eq!((ids.take(), ids.take()), (2, 3));
+        let mut ids = FreeIds::new([3, 1].into_iter());
+        assert_eq!(ids.take(), 4);
+        assert_eq!(FreeIds::new(std::iter::empty()).take(), 1);
+    }
 
     #[test]
     fn parts_must_be_utf8_text_starting_with_a_tag() {

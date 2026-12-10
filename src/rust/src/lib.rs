@@ -277,7 +277,7 @@ pub extern "C" fn xl_create_new(from: *const c_char, to: *const c_char) -> XlRes
 
 /// One sheet's used cells (see `read::Grid`): ints are
 /// `[first_row, first_col, nrow, ncol, is_1904, n_merged, filled,
-/// merged..., text ids...]`; bytes are the kinds then the pads; doubles the numbers,
+/// records, merged..., text ids...]`; bytes are the kinds then the pads; doubles the numbers,
 /// all column-major; strings the distinct texts the ids index from 0.
 #[no_mangle]
 pub extern "C" fn xl_read(
@@ -286,10 +286,14 @@ pub extern "C" fn xl_read(
     before: *const c_char,
 ) -> XlResult {
     run::<read::Failure, _>(&[path, sheet, before], |a| {
-        // The cells spanned and filled by the sheets read before this one
-        // in the same call, as two whole numbers.
+        // The cells spanned, filled and given by the sheets read before
+        // this one in the same call, as three whole numbers.
         let mut nums = a[2].split(' ').map(|n| n.parse::<u64>().unwrap_or(0));
-        let before = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+        let before = (
+            nums.next().unwrap_or(0),
+            nums.next().unwrap_or(0),
+            nums.next().unwrap_or(0),
+        );
         let grid = read::read_sheet(a[0], a[1], before)?;
         let mut out = Out::default();
         out.ints.extend([
@@ -300,6 +304,7 @@ pub extern "C" fn xl_read(
             grid.is_1904 as i32,
             grid.merged.len() as i32,
             grid.filled.min(i32::MAX as u64) as i32,
+            grid.records.min(i32::MAX as u64) as i32,
         ]);
         for m in &grid.merged {
             out.ints.extend(m);

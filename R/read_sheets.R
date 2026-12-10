@@ -44,6 +44,7 @@ read_sheets <- function(path, sheets = NULL, ...) {
   seen <- new.env(parent = emptyenv())
   seen$area <- 0
   seen$filled <- 0
+  seen$records <- 0
   seen$info <- info
   seen$full <- full
   seen$read <- logical(length(info$names))
