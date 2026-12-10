@@ -7,8 +7,9 @@
 #' from what xlkit understands.
 #'
 #' A cell keeps its own format, so a template's formatted cell shows the
-#' new value as the template meant. A date written into a cell whose
-#' format does not show dates gets the `yyyy-mm-dd` format and keeps its
+#' new value as the template meant. A date written into a cell that
+#' already shows dates keeps that cell's format. A new cell, or one whose
+#' format does not show dates, gets the `yyyy-mm-dd` format and keeps its
 #' font, fill and borders.
 #'
 #' What a value becomes:
@@ -21,6 +22,7 @@
 #' | a data frame | a table with its header row, from that cell |
 #' | [xl_formula()] | a formula; Excel calculates it when the file is opened |
 #' | `NA` | an empty cell, keeping its format |
+#' | [xl_cell()] | its value, in that cell, with its own style applied after `styles` and `merge` |
 #'
 #' Text is written as text, never as a formula. The workbook is marked so
 #' Excel recalculates every formula when it opens the file; until then,
@@ -40,7 +42,8 @@
 #' @param sheet The sheet's name (or its position). A sheet the workbook
 #'   does not have is added after the last tab.
 #' @param ... Cells and values, such as `C4 = 1250` or
-#'   `B2 = "Results for 2024"`.
+#'   `B2 = "Results for 2024"`. A value in [xl_cell()] brings its own
+#'   style, such as `B2 = xl_cell("Results for 2024", bold = TRUE)`.
 #' @param styles A list of styles from [xl_style()], named by cell or
 #'   range, such as `list(B2 = xl_style(bold = TRUE, size = 14))`. A style
 #'   changes only what it sets; the cell keeps the rest of its format. A
@@ -48,7 +51,9 @@
 #'   less) gets a message naming them.
 #' @param merge Ranges to merge, such as `"B2:F2"`, or a list of styles
 #'   named by the ranges to merge. Excel keeps only a merged range's
-#'   top-left value, so the other cells must be empty.
+#'   top-left value, so the other cells must be empty. A range the sheet
+#'   already merges exactly is left as it is; one that partly overlaps a
+#'   merged range is refused.
 #' @return `path`, invisibly.
 #' @seealso [write_sheet()] to write a table to a sheet, [write_xlsx()]
 #'   for a new workbook.
@@ -57,10 +62,18 @@
 #' path <- file.path(tempdir(), "template.xlsx")
 #' file.copy(xlkit_example("template.xlsx"), path, overwrite = TRUE)
 #' write_cells(path, sheet = "Cover", C4 = 1250, C5 = as.Date("2024-12-31"))
+#' # A style by cell, in `styles`
 #' write_cells(
 #'   path, sheet = "Cover",
 #'   B2 = "Results for 2024",
 #'   styles = list(B2 = xl_style(bold = TRUE, size = 14)),
+#'   merge = "B2:F2"
+#' )
+#' # The same style beside the value. B2:F2 is merged already, so it is
+#' # left as it is.
+#' write_cells(
+#'   path, sheet = "Cover",
+#'   B2 = xl_cell("Results for 2024", bold = TRUE, size = 14),
 #'   merge = "B2:F2"
 #' )
 #' read_xlsx(path, sheet = "Cover", header = FALSE)
@@ -88,6 +101,9 @@ write_cells <- function(path, sheet, ..., styles = NULL, merge = NULL) {
 
   p <- new_cell_plan(sh$name)
   p$added <- sh$note
+  # The styles of values given with `xl_cell()`, by the block of cells
+  # each value made.
+  inline <- list()
   for (k in seq_along(values)) {
     cl <- parse_cells(nm[[k]])
     if (is.null(cl) || cl[[1]] != cl[[3]] || cl[[2]] != cl[[4]]) {
@@ -100,6 +116,11 @@ write_cells <- function(path, sheet, ..., styles = NULL, merge = NULL) {
     c <- cl[[2]]
     v <- values[[k]]
     what <- paste0("`", nm[[k]], "`")
+    style <- NULL
+    if (inherits(v, "xl_cell")) {
+      style <- v$style
+      v <- v$value
+    }
     if (is.data.frame(v)) {
       add_table(p, v, r, c, "names", "labels", "", list(), list(columns = list()), NULL, TRUE, what, call)
     } else if (is.matrix(v)) {
@@ -114,10 +135,18 @@ write_cells <- function(path, sheet, ..., styles = NULL, merge = NULL) {
     } else {
       check_fits(r, c, length(v), 1, what, call)
       add_vector(p, v, r, c, "labels", "", NULL, TRUE, what, call)
+      if (!is.null(style)) inline[[length(inline) + 1]] <- list(block = length(p$blocks), style = style)
       p$pieces <- c(p$pieces, r - 1L, c - 1L, length(v), 1L, 0L)
     }
   }
   apply_edit_styles(p, c(ranges, Filter(function(m) !is.null(m$style), merges)))
+  # A value's own style goes over `styles` and `merge`; a later value for
+  # the same cell replaces it, style and all.
+  for (s in inline) {
+    p$blocks[[s$block]]$fmt <- vapply(p$blocks[[s$block]]$fmt, function(id) {
+      format_id(p$reg, style_merge(format_style(p$reg, id), s$style))
+    }, integer(1))
+  }
   p$messages <- c(p$messages, percent_messages(p$blocks, function(id) format_style(p$reg, id)$format))
   parts <- edit_parts(p, 0L, merges = merges, new = if (where$exists) sh$new else NA)
   src <- where$full

@@ -166,6 +166,81 @@ style_merge <- function(a, b) {
 
 is_style <- function(x) inherits(x, "xl_style")
 
+#' A value with its own style, for one cell
+#'
+#' Puts a style beside the value it belongs to in [write_cells()]:
+#' `B2 = xl_cell("Results for 2024", bold = TRUE)` writes the text to B2
+#' and makes it bold. [write_cells()] applies the style after `styles` and
+#' the styles in `merge`. It changes only what it sets, so the cell keeps
+#' a range's alignment when `xl_cell()` sets only the size.
+#'
+#' `xl_cell()` holds one cell's value. Write a vector, matrix or data
+#' frame bare and style its cells with `styles`. A style saved from
+#' [xl_style()] goes in `styles` too, such as `styles = list(B2 = title)`.
+#'
+#' @param value One value: a number, text, a logical, a date or
+#'   date-time, `NA` for an empty cell, or a formula from [xl_formula()].
+#' @inheritParams xl_style
+#' @return An `xl_cell` object, for the `...` of [write_cells()].
+#' @seealso [write_cells()], [xl_style()]
+#' @export
+#' @examples
+#' xl_cell("Births by region, 2024", bold = TRUE, size = 14)
+#' path <- file.path(tempdir(), "fertility.xlsx")
+#' write_cells(
+#'   path, sheet = "Summary",
+#'   A1 = xl_cell("Total fertility rate, 2024", bold = TRUE),
+#'   B1 = xl_cell(1.62, format = "0.00")
+#' )
+xl_cell <- function(value, bold = NULL, italic = NULL, underline = NULL, size = NULL, font = NULL,
+                    color = NULL, fill = NULL, border = NULL, align = NULL, valign = NULL,
+                    wrap = NULL, indent = NULL, format = NULL) {
+  call <- rlang::current_env()
+  what <- if (inherits(value, "xl_cell")) {
+    "It is already an `xl_cell()`."
+  } else if (is.data.frame(value)) {
+    "It is a data frame."
+  } else if (is.matrix(value)) {
+    paste0("It is a ", nrow(value), " x ", ncol(value), " matrix.")
+  } else if (is.null(value) || (is.list(value) && !inherits(value, "POSIXlt")) || !vctrs::obj_is_vector(value)) {
+    paste0("It is ", what_it_is(value), ".")
+  } else if (length(value) != 1) {
+    paste0("It has ", if (length(value)) fmt_count(length(value)) else "no", " values.")
+  }
+  if (!is.null(what)) {
+    rlang::abort(c(
+      "`value` must be one value for one cell, such as a number, text, a date or NA.",
+      x = what,
+      i = "Write a vector, matrix or data frame bare, and style its cells with `styles`, such as `styles = list(\"B2:D4\" = xl_style(bold = TRUE))`."
+    ), call = call)
+  }
+  # xl_style() checks the style; its errors are about xl_cell()'s arguments.
+  style <- rlang::try_fetch(
+    xl_style(bold = bold, italic = italic, underline = underline, size = size, font = font, color = color,
+             fill = fill, border = border, align = align, valign = valign, wrap = wrap, indent = indent,
+             format = format),
+    rlang_error = function(cnd) {
+      cnd$call <- rlang::frame_call(call)
+      rlang::cnd_signal(cnd)
+    }
+  )
+  structure(list(value = value, style = style), class = "xl_cell")
+}
+
+#' @export
+format.xl_cell <- function(x, ...) {
+  v <- x$value
+  shown <- if (is.character(v) && !inherits(v, "xl_formula") && !is.na(v)) dquote(v) else format(v)
+  style <- if (length(x$style)) paste(" with", sub("^<xl_style> ", "", format(x$style))) else " (keeps the cell's style)"
+  paste0("<xl_cell> ", shown, style)
+}
+
+#' @export
+print.xl_cell <- function(x, ...) {
+  cat(format(x), "\n", sep = "")
+  invisible(x)
+}
+
 #' Excel formulas
 #'
 #' Marks text as Excel formulas, for [write_xlsx()]: a column of class

@@ -722,12 +722,12 @@ write_xlsx(data.frame(share = c(25.6, 40.2)), "shares.xlsx", formats = c(share =
 ```
 
 The file is written as asked. xlkit judges each number by the format
-its cell ends up with, after `formats` and every style in `styles` and
-`merge`, so a later format without `%` clears it. The message names the
-column when all its numbers get the format, and the cells otherwise.
-`write_sheet()` and `write_cells()` say it too. A cell they write
-without a format of its own keeps the one it had in the workbook, which
-xlkit does not judge.
+its cell ends up with, after `formats`, every style in `styles` and
+`merge`, and the style of an `xl_cell()`, so a later format without `%`
+clears it. The message names the column when all its numbers get the
+format, and the cells otherwise. `write_sheet()` and `write_cells()` say
+it too. A cell they write without a format of its own keeps the one it
+had in the workbook, which xlkit does not judge.
 
 Dates take formats such as `"yyyy-mm-dd"`, `"d mmm yyyy"` and
 `"mm/dd/yyyy hh:mm"`.
@@ -815,8 +815,10 @@ shows the new value the way the template meant:
 write_cells(path, sheet = "Cover", C4 = 1250, C5 = as.Date("2024-12-31"))
 ```
 
-If a cell's format does not show dates and you write a date, xlkit
-gives it the `yyyy-mm-dd` format and keeps its font, fill and borders.
+A date written into a cell that already shows dates keeps that cell's
+format, as C5's `d mmm yyyy` does here. A new cell, or one whose format
+does not show dates, gets the `yyyy-mm-dd` format and keeps its font,
+fill and borders.
 
 What a value becomes:
 
@@ -828,6 +830,7 @@ What a value becomes:
 | a data frame | a table with its header row, from that cell |
 | `xl_formula("SUM(C2:C9)")` | a formula; Excel calculates it when the file is opened |
 | `NA` | an empty cell, keeping its format |
+| `xl_cell("Results for 2024", bold = TRUE)` | that value, with its own style, applied after `styles` and `merge` |
 
 `styles` and `merge` work as in `write_xlsx()`, by range:
 
@@ -839,6 +842,26 @@ write_cells(
   merge = "B2:F2"
 )
 ```
+
+`xl_cell()` puts the style beside the value instead. This call writes
+the same cells:
+
+```r
+write_cells(
+  path, sheet = "Cover",
+  B2 = xl_cell("Results for 2024", bold = TRUE, size = 14),
+  merge = "B2:F2"
+)
+```
+
+`xl_cell()` takes the arguments of `xl_style()`, and holds one value
+for one cell. Its style changes only what it sets, and xlkit applies it
+after `styles` and the styles in `merge`. To style a vector, matrix or
+data frame, write it bare and give its cells a style in `styles`.
+
+Either call can run again. `write_cells()` leaves alone a range the
+sheet already merges exactly, and refuses one that partly overlaps a
+merged range.
 
 **Put a table at a cell, keeping the rest of the sheet.** Give
 `write_sheet()` the cell where the table starts. It writes only the
@@ -1094,7 +1117,9 @@ write_cells(path, sheet, ..., styles = NULL, merge = NULL)
 Writes values into cells of an existing sheet (made if missing),
 keeping the rest of the file. `...` are `cell = value` pairs, as in
 [the table above](#fill-in-an-existing-workbook). `merge`: ranges to
-merge. Returns `path` invisibly.
+merge; a range the sheet already merges exactly is left as it is, and
+one that partly overlaps a merged range is refused. Returns `path`
+invisibly.
 
 ### `xl_style()`
 
@@ -1105,6 +1130,19 @@ xl_style(bold = NULL, italic = NULL, underline = NULL, size = NULL, font = NULL,
 ```
 
 A cell style. Arguments left `NULL` keep what the cell has.
+
+### `xl_cell()`
+
+```r
+xl_cell(value, bold = NULL, italic = NULL, underline = NULL, size = NULL, font = NULL,
+        color = NULL, fill = NULL, border = NULL, align = NULL, valign = NULL,
+        wrap = NULL, indent = NULL, format = NULL)
+```
+
+One value with its own style, for the `...` of `write_cells()`:
+`B2 = xl_cell("Results for 2024", bold = TRUE)`. `value` is a number,
+text, a logical, a date or date-time, `NA` or an `xl_formula()`.
+`write_cells()` applies the style after `styles` and `merge`.
 
 ### `xl_formula()`
 
