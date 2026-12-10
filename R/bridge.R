@@ -122,10 +122,10 @@ read_grid <- function(path, sheet, call, seen = NULL) {
   if (!is.null(seen)) {
     seen$area <- seen$area + as.double(nrow) * ncol
     seen$filled <- seen$filled + ints[[7]]
-    seen$records <- seen$records + ints[[8]]
+    seen$records <- seen$records + res$doubles[[n + 1]]
   }
   n_merged <- ints[[6]]
-  merged <- matrix(ints[8 + seq_len(4 * n_merged)], ncol = 4, byrow = TRUE,
+  merged <- matrix(ints[7 + seq_len(4 * n_merged)], ncol = 4, byrow = TRUE,
                    dimnames = list(NULL, c("r1", "c1", "r2", "c2")))
   bytes <- as.integer(res$bytes)
   list(
@@ -133,9 +133,9 @@ read_grid <- function(path, sheet, call, seen = NULL) {
     is_1904 = ints[[5]] == 1L,
     kind = bytes[seq_len(n)],
     pad = bytes[n + seq_len(n)],
-    num = res$doubles,
+    num = res$doubles[seq_len(n)],
     # Each distinct text comes once, and each cell says which it holds.
-    text = res$strings[ints[8 + 4 * n_merged + seq_len(n)] + 1L],
+    text = res$strings[ints[7 + 4 * n_merged + seq_len(n)] + 1L],
     merged = merged
   )
 }

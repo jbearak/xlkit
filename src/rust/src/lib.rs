@@ -277,8 +277,9 @@ pub extern "C" fn xl_create_new(from: *const c_char, to: *const c_char) -> XlRes
 
 /// One sheet's used cells (see `read::Grid`): ints are
 /// `[first_row, first_col, nrow, ncol, is_1904, n_merged, filled,
-/// records, merged..., text ids...]`; bytes are the kinds then the pads; doubles the numbers,
-/// all column-major; strings the distinct texts the ids index from 0.
+/// merged..., text ids...]`; bytes are the kinds then the pads; doubles the numbers,
+/// all column-major, then the records (`read::Grid::records`), which a
+/// large file can give more of than an int holds; strings the distinct texts the ids index from 0.
 #[no_mangle]
 pub extern "C" fn xl_read(
     path: *const c_char,
@@ -304,7 +305,6 @@ pub extern "C" fn xl_read(
             grid.is_1904 as i32,
             grid.merged.len() as i32,
             grid.filled.min(i32::MAX as u64) as i32,
-            grid.records.min(i32::MAX as u64) as i32,
         ]);
         for m in &grid.merged {
             out.ints.extend(m);
@@ -313,6 +313,7 @@ pub extern "C" fn xl_read(
         out.bytes = grid.kinds;
         out.bytes.extend(grid.pads);
         out.doubles = grid.numbers;
+        out.doubles.push(grid.records as f64);
         out.strings = grid.texts;
         Ok(out)
     })

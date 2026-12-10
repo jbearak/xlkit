@@ -1028,21 +1028,24 @@ fn chart(
     let Some(xml) = pkg.read(part)? else {
         return Ok(None);
     };
-    let Some(fs) = splice::live_elements_at_most(&xml, b"f", *left as usize) else {
-        return Err(Failure::Corrupt(format!(
-            "its charts have more than the {most} formulas xlkit reads from parts their size"
-        )));
-    };
-    *left -= fs.len() as u64;
     // A formula inside another would be read, and its text copied, once
     // for each formula around it.
-    if fs.windows(2).any(|w| w[1].1.start < w[0].1.end) {
-        return Err(Failure::Corrupt(format!(
-            "its part {part} has a formula inside a formula"
-        )));
-    }
+    let fs = match splice::flat_elements(&xml, b"f", *left as usize) {
+        Ok(fs) => fs,
+        Err(splice::NotFlat::TooMany) => {
+            return Err(Failure::Corrupt(format!(
+                "its charts have more than the {most} formulas xlkit reads from parts their size"
+            )))
+        }
+        Err(splice::NotFlat::Nested) => {
+            return Err(Failure::Corrupt(format!(
+                "its part {part} has a formula inside a formula"
+            )))
+        }
+    };
+    *left -= fs.len() as u64;
     let mut refs = Vec::new();
-    for (_, s) in fs {
+    for s in fs {
         let raw = String::from_utf8_lossy(&xml[s.inner_start..s.inner_end]);
         let text = splice::decode_xml(&raw);
         let Some(bang) = text.rfind('!') else {

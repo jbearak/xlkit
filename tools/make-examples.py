@@ -1383,7 +1383,8 @@ def ids_and_repeats():
 
     save(wb, os.path.join(FIXTURES, "split-chart-formulas.xlsx"), split_formulas)
 
-    # A formula inside a formula: each would copy the text both hold.
+    # A hundred thousand formulas, each inside the one before: each would
+    # look for its end past the rest and copy the text they all hold.
     wb = births_sheet()
     chart = BarChart()
     chart.add_data(Reference(wb["Births"], min_col=2, min_row=1, max_row=3), titles_from_data=True)
@@ -1392,7 +1393,7 @@ def ids_and_repeats():
     def nested(name, data):
         if name == "xl/charts/chart1.xml":
             close = re.search(rb"</(\w+:)?chartSpace>", data)
-            f = b"<c:f><c:f>Births!$B$2:$B$3</c:f></c:f>"
+            f = b"<c:f>" * 100000 + b"Births!$B$2:$B$3" + b"</c:f>" * 100000
             data = data[:close.start()] + f + data[close.start():]
         return data
 
