@@ -3,6 +3,10 @@
 Read and write Excel `.xlsx` workbooks from R, and fill in workbooks
 people made by hand without losing their charts and formats.
 
+Like other R packages, xlkit can write to specific cells in an existing
+workbook. What sets xlkit apart is that it patches the worksheet XML
+directly and copies every untouched workbook part byte for byte.
+
 ```r
 library(xlkit)
 
@@ -24,10 +28,9 @@ write_cells("template.xlsx", sheet = "Cover", C4 = 1250, C5 = as.Date("2024-12-3
   and `xlsx_problems()` lists them.
 - **Readable output by default.** A bold header that stays in view, and
   columns as wide as their contents. Number formats by column name.
-- **Templates stay intact.** `write_sheet()` and `write_cells()` rewrite
-  only the cells they write and copy the rest of the file byte for
-  byte: charts, comments, conditional formats, pivot tables, macros.
-  `write_xlsx()` never replaces a file unless told to.
+- **Templates stay intact.** `write_sheet()` and `write_cells()` keep
+  charts, comments, conditional formats, pivot tables, and macros.
+  `write_xlsx()` replaces an existing file only with `replace = TRUE`.
 - **Labels.** Variable labels as the header, value labels as the
   text, and long headers back as variable labels, for labelled columns
   from haven, labelled, sjlabelled or dtaparser.
