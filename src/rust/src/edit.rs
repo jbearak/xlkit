@@ -1244,6 +1244,18 @@ fn sheet_named(list: &[SheetEntry], name: &str) -> Option<usize> {
         .or_else(|| list.iter().position(|s| same_name(&s.name, name)))
 }
 
+/// The merged ranges in `asked` that the sheet does not already merge
+/// exactly. Ranges are compared as read, so `$B$2:$F$2` or `b2:f2` in
+/// the sheet is B2:F2. One that only overlaps a merged range is kept, for
+/// `splice::add_merges()` to refuse.
+fn not_merged(sheet_xml: &[u8], asked: Vec<[u32; 4]>) -> Result<Vec<[u32; 4]>, SpliceError> {
+    if asked.is_empty() {
+        return Ok(asked);
+    }
+    let have = splice::merges(sheet_xml)?;
+    Ok(asked.into_iter().filter(|m| !have.contains(m)).collect())
+}
+
 // ---------------------------------------------------------------------
 // The edit
 
@@ -1536,12 +1548,18 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     }
 
     // New merged ranges must not hide values.
-    let merges: Vec<[u32; 4]> = plan
+    let mut merges: Vec<[u32; 4]> = plan
         .merges
         .chunks(4)
         .filter(|m| m.len() == 4 && m.iter().all(|&x| x >= 0))
         .map(|m| [m[0] as u32, m[1] as u32, m[2] as u32, m[3] as u32])
         .collect();
+    // A cell edit keeps the sheet's merged ranges, so one asked for again
+    // is left as it is and the same call can run twice. Replacing the
+    // sheet clears them, so there every range asked for is added.
+    if !replace && !is_new {
+        merges = not_merged(&sheet_xml, merges).map_err(splice_failure)?;
+    }
     // Array formulas and data tables, whose results fill cells the sheet
     // need not store.
     let arrays: Vec<[u32; 4]> = match (
@@ -2375,6 +2393,75 @@ mod tests {
         assert!(rels.ends_with("Target=\"worksheets/sheet3.xml\"/></pkg:Relationships>"));
         let ct = read(&dst, "[Content_Types].xml");
         assert!(ct.ends_with("<ct:Override PartName=\"/xl/worksheets/sheet3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></ct:Types>"), "{ct}");
+    }
+
+    #[test]
+    fn a_range_the_sheet_merges_exactly_is_not_asked_for_again() {
+        let xml = format!("<worksheet xmlns=\"{MAIN}\"><sheetData/><mergeCells count=\"2\"><mergeCell ref=\"$B$2:$F$2\"/><mergeCell ref=\"h1:i3\"/></mergeCells></worksheet>");
+        // B2:F2 and H1:I3 are there; B2:E2 only overlaps B2:F2; A5:B5 is new.
+        let asked = vec![[1, 1, 1, 5], [0, 7, 2, 8], [1, 1, 1, 4], [4, 0, 4, 1]];
+        assert_eq!(
+            not_merged(xml.as_bytes(), asked).unwrap(),
+            vec![[1, 1, 1, 4], [4, 0, 4, 1]]
+        );
+        let none = format!("<worksheet xmlns=\"{MAIN}\"><sheetData/></worksheet>");
+        assert_eq!(
+            not_merged(none.as_bytes(), vec![[1, 1, 1, 5]]).unwrap(),
+            vec![[1, 1, 1, 5]]
+        );
+    }
+
+    #[test]
+    fn a_merge_asked_for_again_is_kept_once_and_added_to_a_replaced_sheet() {
+        let dir = std::env::temp_dir().join(format!("xlkit-edit-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.xlsx").to_string_lossy().into_owned();
+        let src = dir.join("src.xlsx").to_string_lossy().into_owned();
+        let dst = dir.join("dst.xlsx").to_string_lossy().into_owned();
+        package(&plain);
+        // Sheet B with A1:B1 merged, written `$a$1:b1`, as Excel does not.
+        let mut z = ZipArchive::new(File::open(&plain).unwrap()).unwrap();
+        let mut w = ZipWriter::new(File::create(&src).unwrap());
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            let name = f.name().unwrap().into_owned();
+            let mut data = String::new();
+            f.read_to_string(&mut data).unwrap();
+            if name == "xl/worksheets/sheet2.xml" {
+                data = data.replace(
+                    "</sheetData>",
+                    "</sheetData><mergeCells count=\"1\"><mergeCell ref=\"$a$1:b1\"/></mergeCells>",
+                );
+            }
+            w.start_file(name, SimpleFileOptions::default()).unwrap();
+            w.write_all(data.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        // A1 = 5, merging `merges`; `ints[0]` is 1 to replace the sheet.
+        let p = |ints: &'static [i32], merges: &'static [i32]| EditPlan {
+            fmts: &[-1],
+            ints,
+            merges,
+            ..plan("B", None, &[0, 0, 1], &[1], &[0], &[5.0])
+        };
+        // Editing cells: A1:B1 is left as it is; A1:C1 overlaps it.
+        edit(&src, &dst, &p(&[0, -1, -1], &[0, 0, 0, 1])).unwrap();
+        let sheet = read(&dst, "xl/worksheets/sheet2.xml");
+        assert!(
+            sheet.contains("<mergeCells count=\"1\"><mergeCell ref=\"$a$1:b1\"/></mergeCells>"),
+            "{sheet}"
+        );
+        std::fs::remove_file(&dst).ok();
+        assert!(matches!(
+            edit(&src, &dst, &p(&[0, -1, -1], &[0, 0, 0, 2])),
+            Err(Failure::MergeOverlap(_))
+        ));
+        // Replacing the sheet clears its merged ranges, so A1:B1 is added.
+        std::fs::remove_file(&dst).ok();
+        edit(&src, &dst, &p(&[1, -1, -1], &[0, 0, 0, 1])).unwrap();
+        let sheet = read(&dst, "xl/worksheets/sheet2.xml");
+        assert_eq!(sheet.matches("<mergeCell ").count(), 1, "{sheet}");
+        assert!(sheet.contains("<mergeCell ref=\"A1:B1\"/>"), "{sheet}");
     }
 
     #[test]

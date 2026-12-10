@@ -56,18 +56,18 @@ test_that("strings stay strings, NA is an empty cell, dates have their formats",
   write_xlsx(types_df(), path)
   seen <- openpyxl(path)
   # "=A1+1" and "https://..." are text, not a formula or a link.
-  expect_identical(xl_cell(seen, "C4")$type, "s")
-  expect_identical(xl_cell(seen, "C4")$value, "'=A1+1'")
-  expect_identical(xl_cell(seen, "C5")$type, "s")
-  expect_identical(xl_cell(seen, "C5")$value, "'https://example.com'")
+  expect_identical(seen_cell(seen, "C4")$type, "s")
+  expect_identical(seen_cell(seen, "C4")$value, "'=A1+1'")
+  expect_identical(seen_cell(seen, "C5")$type, "s")
+  expect_identical(seen_cell(seen, "C5")$value, "'https://example.com'")
   # NA is no cell at all (openpyxl lists only cells with a value or style).
-  expect_null(xl_cell(seen, "A3"))
-  expect_null(xl_cell(seen, "C3"))
-  expect_identical(xl_cell(seen, "D2")$type, "b")
-  expect_identical(xl_cell(seen, "E2")$format, "yyyy-mm-dd")
-  expect_identical(xl_cell(seen, "G2")$format, "yyyy-mm-dd hh:mm:ss")
-  expect_identical(xl_cell(seen, "H2")$format, "hh:mm:ss")
-  expect_identical(xl_cell(seen, "B2")$format, "General")
+  expect_null(seen_cell(seen, "A3"))
+  expect_null(seen_cell(seen, "C3"))
+  expect_identical(seen_cell(seen, "D2")$type, "b")
+  expect_identical(seen_cell(seen, "E2")$format, "yyyy-mm-dd")
+  expect_identical(seen_cell(seen, "G2")$format, "yyyy-mm-dd hh:mm:ss")
+  expect_identical(seen_cell(seen, "H2")$format, "hh:mm:ss")
+  expect_identical(seen_cell(seen, "B2")$format, "General")
 })
 
 test_that("the defaults: bold header, frozen header row, fitted widths up to 60", {
@@ -79,9 +79,9 @@ test_that("the defaults: bold header, frozen header row, fitted widths up to 60"
   expect_identical(seen$sheets$name, "Sheet1")
   expect_identical(seen$sheets$freeze, "'A2'")
   expect_identical(seen$sheets$filter, "")
-  expect_true(xl_cell(seen, "A1")$bold)
-  expect_true(xl_cell(seen, "B1")$bold)
-  expect_false(xl_cell(seen, "A2")$bold)
+  expect_true(seen_cell(seen, "A1")$bold)
+  expect_true(seen_cell(seen, "B1")$bold)
+  expect_false(seen_cell(seen, "A2")$bold)
   w <- setNames(seen$widths$width, seen$widths$col)
   # rust_xlsxwriter adds Excel's padding of about 0.71 to the width.
   expect_lte(w[["B"]], 61)
@@ -111,7 +111,7 @@ test_that("a time of 24 hours or more is shown [h]:mm:ss", {
   back <- read_xlsx(path)
   expect_equal(as.numeric(back$d), c(5400, 90000))
   skip_if_no_openpyxl()
-  expect_identical(xl_cell(openpyxl(path), "A2")$format, "[h]:mm:ss")
+  expect_identical(seen_cell(openpyxl(path), "A2")$format, "[h]:mm:ss")
 })
 
 test_that("NA can be written as text with `na`", {
@@ -145,10 +145,10 @@ test_that("xl_formula() columns write formulas, with or without =", {
   expect_identical(read_xlsx(path)$y, c(NA, NA, NA))
   skip_if_no_openpyxl()
   seen <- openpyxl(path)
-  expect_identical(xl_cell(seen, "B2")$type, "f")
-  expect_identical(xl_cell(seen, "B2")$value, "'=A2*2'")
-  expect_identical(xl_cell(seen, "B3")$value, "'=A3*2'")
-  expect_null(xl_cell(seen, "B4"))
+  expect_identical(seen_cell(seen, "B2")$type, "f")
+  expect_identical(seen_cell(seen, "B2")$value, "'=A2*2'")
+  expect_identical(seen_cell(seen, "B3")$value, "'=A3*2'")
+  expect_null(seen_cell(seen, "B4"))
 })
 
 test_that("xl_formula() keeps its class and prints with =", {

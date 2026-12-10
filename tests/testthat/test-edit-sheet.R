@@ -14,7 +14,7 @@ test_that("write_sheet() replaces a sheet's cells and keeps the sheet", {
   skip_if_no_openpyxl()
   seen <- openpyxl(path)
   expect_identical(seen$sheets$freeze[seen$sheets$name == "Data"], "'A2'")
-  expect_true(xl_cell(seen, "A1", "Data")$bold)
+  expect_true(seen_cell(seen, "A1", "Data")$bold)
 })
 
 test_that("the cells, formats and merged ranges of the old sheet go", {
@@ -48,7 +48,7 @@ test_that("`at` writes only the cells the table covers", {
   expect_identical(new, old)
   # With `at`, the header keeps its cells' formats: not bold.
   skip_if_no_openpyxl()
-  expect_false(xl_cell(openpyxl(path), "H2", "Data")$bold)
+  expect_false(seen_cell(openpyxl(path), "H2", "Data")$bold)
 })
 
 test_that("a new sheet goes after the last tab, or after `after`", {
@@ -60,7 +60,7 @@ test_that("a new sheet goes after the last tab, or after `after`", {
   skip_if_no_openpyxl()
   seen <- openpyxl(path)
   expect_identical(seen$sheets$freeze[seen$sheets$name == "Second"], "'A2'")
-  expect_true(xl_cell(seen, "A1", "Second")$bold)
+  expect_true(seen_cell(seen, "A1", "Second")$bold)
   expect_true(any(seen$widths$sheet == "Second"))
   expect_snapshot(error = TRUE, write_sheet(months, path, sheet = "Third", after = "Cuver"))
 })
@@ -126,5 +126,5 @@ test_that("a cell a smaller table leaves is cleared even when the call styles it
   got <- read_xlsx(path, sheet = "Data", range = "A1:B7")
   expect_identical(got$year, c(2019L, 2020L, rep(NA, 4)))
   skip_if_no_openpyxl()
-  expect_true(xl_cell(openpyxl(path), "A5", "Data")$bold)
+  expect_true(seen_cell(openpyxl(path), "A5", "Data")$bold)
 })

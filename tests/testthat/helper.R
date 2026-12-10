@@ -76,7 +76,7 @@ openpyxl <- function(path) {
 }
 
 # One cell of openpyxl()'s cells, as a list.
-xl_cell <- function(seen, cell, sheet = seen$sheets$name[[1]]) {
+seen_cell <- function(seen, cell, sheet = seen$sheets$name[[1]]) {
   hit <- seen$cells[seen$cells$sheet == sheet & seen$cells$cell == cell, , drop = FALSE]
   if (!nrow(hit)) return(NULL)
   as.list(hit[1, ])

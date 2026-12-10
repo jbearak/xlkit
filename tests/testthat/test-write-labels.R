@@ -29,8 +29,8 @@ test_that("value labels are written as text, codes without one as codes, with a 
   expect_identical(back$sex[1:4], c("Male", "Female", "Male", "9"))
   skip_if_no_openpyxl()
   seen <- openpyxl(path)
-  expect_identical(xl_cell(seen, "A2")$type, "s")
-  expect_identical(xl_cell(seen, "A5")$type, "n")
+  expect_identical(seen_cell(seen, "A2")$type, "s")
+  expect_identical(seen_cell(seen, "A5")$type, "n")
 })
 
 test_that("the message names each code and one cell in the singular", {

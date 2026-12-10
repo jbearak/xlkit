@@ -28,9 +28,9 @@ test_that("tables on one sheet are stacked under bold titles, gap rows apart", {
   expect_identical(bare(read_xlsx(path, range = "A8:B11")), tibble::as_tibble(counts))
   skip_if_no_openpyxl()
   seen <- openpyxl(path)
-  expect_true(xl_cell(seen, "A1")$bold)
-  expect_true(xl_cell(seen, "A7")$bold)
-  expect_true(xl_cell(seen, "A8")$bold)
+  expect_true(seen_cell(seen, "A1")$bold)
+  expect_true(seen_cell(seen, "A7")$bold)
+  expect_true(seen_cell(seen, "A8")$bold)
   # No one header row belongs to every table, so nothing is frozen.
   expect_identical(seen$sheets$freeze, "")
 })

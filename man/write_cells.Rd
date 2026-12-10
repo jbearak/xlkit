@@ -14,7 +14,8 @@ workbook is made.}
 does not have is added after the last tab.}
 
 \item{...}{Cells and values, such as \code{C4 = 1250} or
-\code{B2 = "Results for 2024"}.}
+\code{B2 = "Results for 2024"}. A value in \code{\link[=xl_cell]{xl_cell()}} brings its own
+style, such as \code{B2 = xl_cell("Results for 2024", bold = TRUE)}.}
 
 \item{styles}{A list of styles from \code{\link[=xl_style]{xl_style()}}, named by cell or
 range, such as \code{list(B2 = xl_style(bold = TRUE, size = 14))}. A style
@@ -24,7 +25,9 @@ less) gets a message naming them.}
 
 \item{merge}{Ranges to merge, such as \code{"B2:F2"}, or a list of styles
 named by the ranges to merge. Excel keeps only a merged range's
-top-left value, so the other cells must be empty.}
+top-left value, so the other cells must be empty. A range the sheet
+already merges exactly is left as it is; one that partly overlaps a
+merged range is refused.}
 }
 \value{
 \code{path}, invisibly.
@@ -38,8 +41,9 @@ from what xlkit understands.
 }
 \details{
 A cell keeps its own format, so a template's formatted cell shows the
-new value as the template meant. A date written into a cell whose
-format does not show dates gets the \code{yyyy-mm-dd} format and keeps its
+new value as the template meant. A date written into a cell that
+already shows dates keeps that cell's format. A new cell, or one whose
+format does not show dates, gets the \code{yyyy-mm-dd} format and keeps its
 font, fill and borders.
 
 What a value becomes:\tabular{ll}{
@@ -50,6 +54,7 @@ What a value becomes:\tabular{ll}{
    a data frame \tab a table with its header row, from that cell \cr
    \code{\link[=xl_formula]{xl_formula()}} \tab a formula; Excel calculates it when the file is opened \cr
    \code{NA} \tab an empty cell, keeping its format \cr
+   \code{\link[=xl_cell]{xl_cell()}} \tab its value, in that cell, with its own style applied after \code{styles} and \code{merge} \cr
 }
 
 
@@ -70,10 +75,18 @@ The guide is \url{https://github.com/jbearak/xlkit/blob/main/docs/r.md}.
 path <- file.path(tempdir(), "template.xlsx")
 file.copy(xlkit_example("template.xlsx"), path, overwrite = TRUE)
 write_cells(path, sheet = "Cover", C4 = 1250, C5 = as.Date("2024-12-31"))
+# A style by cell, in `styles`
 write_cells(
   path, sheet = "Cover",
   B2 = "Results for 2024",
   styles = list(B2 = xl_style(bold = TRUE, size = 14)),
+  merge = "B2:F2"
+)
+# The same style beside the value. B2:F2 is merged already, so it is
+# left as it is.
+write_cells(
+  path, sheet = "Cover",
+  B2 = xl_cell("Results for 2024", bold = TRUE, size = 14),
   merge = "B2:F2"
 )
 read_xlsx(path, sheet = "Cover", header = FALSE)
