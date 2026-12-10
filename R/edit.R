@@ -56,6 +56,23 @@ check_edit_path <- function(path, call) {
   list(full = full, exists = exists)
 }
 
+# Which of `names` is the sheet `name`: the one spelled the same, or else
+# the one that differs only in case. Two that differ only in case (as R
+# lowers them: "\u0130" and "i") leave the sheet unclear, so the edit stops.
+sheet_hit <- function(name, names, path, call) {
+  hit <- match(name, names)
+  if (!is.na(hit)) return(hit)
+  hits <- which(tolower(names) == tolower(name))
+  if (length(hits) > 1) {
+    rlang::abort(c(
+      paste0(basename(path), " has sheets ", and_list(dquote(names[hits])),
+             ", and xlkit cannot tell which of them ", dquote(name), " names. Nothing was written."),
+      i = "Give the sheet's name as the workbook spells it, or its number."
+    ), call = call)
+  }
+  if (length(hits)) hits else NA_integer_
+}
+
 # The sheet to write: its name, and whether the workbook has it. A number
 # picks an existing sheet by position.
 check_edit_sheet <- function(sheet, info, path, call) {
@@ -65,12 +82,13 @@ check_edit_sheet <- function(sheet, info, path, call) {
       rlang::abort(paste0("`sheet = ", sheet, "`, but ", basename(path), " has ",
                           length(names), if (length(names) == 1) " sheet." else " sheets."), call = call)
     }
-    sheet <- names[[sheet]]
+    hit <- as.integer(sheet)
+  } else {
+    if (!rlang::is_string(sheet) || !nzchar(sheet)) {
+      rlang::abort("`sheet` must be a sheet name, as one string.", call = call)
+    }
+    hit <- sheet_hit(sheet, names, path, call)
   }
-  if (!rlang::is_string(sheet) || !nzchar(sheet)) {
-    rlang::abort("`sheet` must be a sheet name, as one string.", call = call)
-  }
-  hit <- match(tolower(sheet), tolower(names))
   if (!is.na(hit)) {
     if (info$types[[hit]] != "worksheet") {
       rlang::abort(c(
@@ -99,7 +117,7 @@ check_after <- function(after, info, path, call) {
     return(names[[after]])
   }
   if (!rlang::is_string(after)) rlang::abort("`after` must be a sheet name, as one string, or NULL.", call = call)
-  hit <- match(tolower(after), tolower(names))
+  hit <- sheet_hit(after, names, path, call)
   if (is.na(hit)) {
     msg <- paste0(basename(path), " has no sheet ", dquote(after), " to put the new sheet after.")
     guess <- closest(after, names)
@@ -465,6 +483,8 @@ edit_failed <- function(res, path, sheet, call) {
     "31" = c(paste0("The column names of Excel table ", dquote(part[[1]]), " would repeat ", dquote(part[[2]]),
                     " (Excel compares them ignoring case). ", nothing),
              i = "Give the data frame's columns names that differ."),
+    "34" = c(paste0(file, " is in Strict Open XML, and xlkit adds sheets only to workbooks in the usual form. ", nothing),
+             i = "Write to one of its sheets, or save it in Excel as an Excel Workbook (.xlsx) first."),
     "33" = c(paste0(res$message, " would hold a date before 1904-01-01, which ", file,
                     " cannot hold: it counts dates from 1904. ", nothing),
              i = "Write the date as text instead, with `format()`."),

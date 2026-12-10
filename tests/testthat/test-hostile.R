@@ -439,3 +439,36 @@ test_that("dates written over a format millions of characters long read it once"
   expect_lt(took, 2)
   expect_identical(read_xlsx(path, header = FALSE, range = "A5:A6")[[1]], as.Date(c("2024-01-01", "2024-01-02")))
 })
+
+test_that("a sheet chosen by number is the one written, whatever R lowers its name to", {
+  path <- temp_copy(fixture("dotted-i.xlsx"))
+  write_cells(path, 2, A2 = 88)
+  write_cells(path, "i", A3 = 89)
+  expect_identical(read_xlsx(path, sheet = 1, header = FALSE)[[1]], 41L)
+  expect_identical(read_xlsx(path, sheet = 2, header = FALSE)[[1]], c(42L, 88L, 89L))
+  # A name that matches neither as spelled, but both in lower case.
+  expect_error(write_cells(path, "I", A4 = 90), "cannot tell which of them \"I\" names")
+})
+
+test_that("resizing a table keeps its columns, not a tableColumn in an extension", {
+  path <- temp_copy(fixture("table-column-ext.xlsx"))
+  write_sheet(data.frame(year = 2021:2023, births = c(120L, 98L, 101L)), path, sheet = "Births", at = "A1")
+  table <- part_text(zip_parts(path), "xl/tables/table1.xml")
+  expect_match(table, '<tableColumns count="2"><tableColumn id="1" name="year"><extLst>', fixed = TRUE)
+  expect_match(table, '</tableColumn><tableColumn id="2" name="births" /></tableColumns>', fixed = TRUE)
+})
+
+test_that("a table named through a nearer namespace declaration keeps its header", {
+  path <- temp_copy(fixture("table-nearer-prefix.xlsx"))
+  expect_error(write_cells(path, "Births", A1 = 88), "header row of Excel table \"BirthsTable\"")
+})
+
+test_that("no sheet is added to a Strict workbook", {
+  path <- temp_copy(fixture("strict.xlsx"))
+  expect_identical(read_xlsx(path, header = FALSE)[[1]], 7L)
+  before <- readBin(path, "raw", file.size(path))
+  expect_error(write_cells(path, "Later", A1 = 8), "is in Strict Open XML")
+  expect_identical(readBin(path, "raw", file.size(path)), before)
+  write_cells(path, "Births", A2 = 8)
+  expect_identical(read_xlsx(path, header = FALSE)[[1]], c(7L, 8L))
+})

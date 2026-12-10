@@ -67,6 +67,9 @@ pub enum Failure {
     MergeHides(String),
     /// A date before 1904-01-01 for a workbook in the 1904 date system.
     Before1904(String),
+    /// A new sheet for a workbook in Strict Open XML, whose namespaces
+    /// xlkit's new parts do not use.
+    Strict,
 }
 
 impl crate::Fail for Failure {
@@ -92,6 +95,7 @@ impl crate::Fail for Failure {
             Failure::TableNames(_) => 31,
             Failure::MergeHides(_) => 32,
             Failure::Before1904(_) => 33,
+            Failure::Strict => 34,
         }
     }
 
@@ -115,7 +119,7 @@ impl crate::Fail for Failure {
             | Failure::MergeHides(m)
             | Failure::Before1904(m) => m.clone(),
             Failure::Refused(c) => c.to_string(),
-            Failure::NoStyles | Failure::NoSheetData => String::new(),
+            Failure::NoStyles | Failure::NoSheetData | Failure::Strict => String::new(),
         }
     }
 }
@@ -756,19 +760,29 @@ fn read_tables(
     {
         Some((_, tp)) => {
             let xml = &sheet_xml[tp.start..tp.end];
-            // The tags whose namespace declarations a tablePart inherits.
-            let outer: Vec<String> = live_elements(sheet_xml, b"worksheet")
-                .into_iter()
-                .next()
-                .map(|(_, s)| tag_text(sheet_xml, &s))
-                .into_iter()
-                .chain(std::iter::once(tag_text(sheet_xml, &tp)))
+            // The tags whose namespace declarations a tablePart inherits,
+            // the nearest first.
+            let outer: Vec<String> = std::iter::once(tag_text(sheet_xml, &tp))
+                .chain(
+                    live_elements(sheet_xml, b"worksheet")
+                        .into_iter()
+                        .next()
+                        .map(|(_, s)| tag_text(sheet_xml, &s)),
+                )
                 .collect();
+            // A table whose relationship id cannot be read is refused, not
+            // passed over, so its header is never written over unawares.
             element_children(xml, b"tableParts")
                 .into_iter()
                 .filter(|(local, _)| local == "tablePart")
-                .filter_map(|(_, s)| rel_id(&tag_text(xml, &s), &outer))
-                .collect()
+                .map(|(_, s)| {
+                    rel_id(&tag_text(xml, &s), &outer).ok_or_else(|| {
+                        Failure::Corrupt(format!(
+                            "{sheet_part} lists a table without saying where its part is"
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?
         }
         None => HashSet::new(),
     };
@@ -896,11 +910,20 @@ fn rewrite_table(t: &Table) -> Vec<u8> {
             }
             "tableColumns" => {
                 let Some(names) = &t.new_names else { continue };
-                let cols: Vec<splice::Span> = live_elements(xml, b"tableColumn")
-                    .into_iter()
-                    .map(|(_, s)| s)
-                    .filter(|s| s.start >= span.inner_start && s.end <= span.inner_end)
-                    .collect();
+                // The list's own columns, not a `tableColumn` an
+                // extension inside one of them holds.
+                let at = span.start;
+                let cols: Vec<splice::Span> =
+                    element_children(&xml[span.start..span.end], b"tableColumns")
+                        .into_iter()
+                        .filter(|(local, _)| local == "tableColumn")
+                        .map(|(_, s)| splice::Span {
+                            start: s.start + at,
+                            end: s.end + at,
+                            inner_start: s.inner_start + at,
+                            inner_end: s.inner_end + at,
+                        })
+                        .collect();
                 let qname_end = tag[1..]
                     .find([' ', '\t', '\n', '\r', '/', '>'])
                     .map(|i| i + 1)
@@ -1164,6 +1187,26 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Whether the workbook is in Strict Open XML: its root says so, or is in
+/// Strict's namespace.
+fn is_strict(wb: &[u8]) -> bool {
+    let Some((_, root)) = live_elements(wb, b"workbook").into_iter().next() else {
+        return false;
+    };
+    let tag = tag_text(wb, &root);
+    attr(&tag, "conformance").is_some_and(|c| c.trim() == "strict")
+        || tag.contains("http://purl.oclc.org/ooxml/spreadsheetml/main")
+}
+
+/// The sheet named `name`: the one spelled the same, or else the first
+/// that differs only in case. Rust and R lower some letters differently
+/// ("İ" and "i"), so a name R chose must not land on another sheet.
+fn sheet_named(list: &[SheetEntry], name: &str) -> Option<usize> {
+    list.iter()
+        .position(|s| s.name == name)
+        .or_else(|| list.iter().position(|s| same_name(&s.name, name)))
+}
+
 // ---------------------------------------------------------------------
 // The edit
 
@@ -1196,9 +1239,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
     let wb_dir = dir_of(&wb_part).to_string();
     let rel_list = rels(&wb_rels, &wb_dir);
     let sheet_list = sheets(&wb)?;
-    let target = sheet_list
-        .iter()
-        .position(|s| same_name(&s.name, plan.sheet));
+    let target = sheet_named(&sheet_list, plan.sheet);
 
     let (sheet_part, sheet_xml, is_new) = match target {
         Some(i) => {
@@ -1216,6 +1257,9 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
             (rel.target.clone(), xml, false)
         }
         None => {
+            if is_strict(&wb) {
+                return Err(Failure::Strict);
+            }
             let mut n = 1;
             let part = loop {
                 let p = format!("xl/worksheets/sheet{n}.xml");
@@ -1637,9 +1681,7 @@ pub fn edit(src: &str, dst: &str, plan: &EditPlan) -> Result<Edited, Failure> {
                 .ok()
         }))
         .take();
-        let after = plan
-            .after
-            .and_then(|a| sheet_list.iter().position(|s| same_name(&s.name, a)));
+        let after = plan.after.and_then(|a| sheet_named(&sheet_list, a));
         let (pos, at) = match (after, sheet_list.last()) {
             (Some(i), _) => (i + 1, sheet_list[i].span.end),
             (None, Some(s)) => (sheet_list.len(), s.span.end),

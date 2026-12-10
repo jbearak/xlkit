@@ -1457,6 +1457,66 @@ def long_formats():
     save(wb, os.path.join(FIXTURES, "long-format.xlsx"), long_code)
 
 
+def sheet_choices():
+    """Workbooks where an edit used to pick the wrong sheet or table
+    column, miss a table, or add a sheet in the wrong dialect: sheets
+    named apart only by a letter R lowers like another, a table column
+    whose extension holds another tableColumn, a sheet that names its
+    table through a nearer namespace declaration, and a Strict workbook."""
+    rels = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    def births_book():
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Births"
+        for row in [["year", "births"], [2021, 120], [2022, 98]]:
+            ws.append(row)
+        ws.add_table(Table(displayName="BirthsTable", ref="A1:B3"))
+        return wb
+
+    # R lowers "\u0130" to "i".
+    wb = openpyxl.Workbook()
+    wb.active.title = "\u0130"
+    wb.active["A1"] = 41
+    wb.create_sheet("i")["A1"] = 42
+    save(wb, os.path.join(FIXTURES, "dotted-i.xlsx"))
+
+    def column_ext(name, data):
+        if name == "xl/tables/table1.xml":
+            old = b'<tableColumn id="1" name="year" />'
+            assert old in data
+            data = data.replace(old, b'<tableColumn id="1" name="year"><extLst><ext uri="urn:registry">'
+                                b'<reg:tableColumn xmlns:reg="urn:registry" units="persons"/>'
+                                b"</ext></extLst></tableColumn>")
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-column-ext.xlsx"), column_ext)
+
+    def nearer_prefix(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            old = b'<tableParts count="1"><tablePart xmlns:r="' + rels + b'" r:id="rId1" /></tableParts>'
+            assert old in data
+            data = data.replace(old, b'<tableParts xmlns:r="' + rels + b'" count="1"><tablePart r:id="rId1" /></tableParts>')
+            data = data.replace(b"<worksheet ", b'<worksheet xmlns:r="urn:registry" ', 1)
+        return data
+
+    save(births_book(), os.path.join(FIXTURES, "table-nearer-prefix.xlsx"), nearer_prefix)
+
+    # Every Transitional namespace in its Strict form.
+    def strict(name, data):
+        data = data.replace(b"http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                            b"http://purl.oclc.org/ooxml/spreadsheetml/main")
+        data = data.replace(rels, b"http://purl.oclc.org/ooxml/officeDocument/relationships")
+        if name == "xl/workbook.xml":
+            data = data.replace(b"<workbook ", b'<workbook conformance="strict" ', 1)
+        return data
+
+    wb = openpyxl.Workbook()
+    wb.active.title = "Births"
+    wb.active["A1"] = 7
+    save(wb, os.path.join(FIXTURES, "strict.xlsx"), strict)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1479,6 +1539,7 @@ def main():
     element_counts()
     ids_and_repeats()
     long_formats()
+    sheet_choices()
 
 
 if __name__ == "__main__":
