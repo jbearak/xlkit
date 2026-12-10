@@ -1434,6 +1434,29 @@ def ids_and_repeats():
     save(births_sheet(), os.path.join(FIXTURES, "mismatched-end.xlsx"), mismatched)
 
 
+def long_formats():
+    """A small workbook whose first cell format shows numbers with a
+    number format millions of characters long, which an edit writing
+    dates used to read again for every cell."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Births"
+    for row in [["year", "births"], [2021, 120], [2022, 98]]:
+        ws.append(row)
+    ws["B2"].number_format = "0.000"
+
+    def long_code(name, data):
+        if name == "xl/styles.xml":
+            assert b'formatCode="0.000"' in data
+            data = data.replace(b'formatCode="0.000"', b'formatCode="' + b"0" * 5_000_000 + b'"')
+            xfs = re.search(rb"<cellXfs[^>]*>\s*<xf ", data)
+            first = data.index(b'numFmtId="0"', xfs.end())
+            data = data[:first] + b'numFmtId="164"' + data[first + len(b'numFmtId="0"'):]
+        return data
+
+    save(wb, os.path.join(FIXTURES, "long-format.xlsx"), long_code)
+
+
 def main():
     os.makedirs(EXTDATA, exist_ok=True)
     os.makedirs(FIXTURES, exist_ok=True)
@@ -1455,6 +1478,7 @@ def main():
     edit_encodings()
     element_counts()
     ids_and_repeats()
+    long_formats()
 
 
 if __name__ == "__main__":

@@ -431,3 +431,11 @@ test_that("an edit refuses a sheet whose end tags do not match", {
   )
   expect_identical(readBin(path, "raw", file.size(path)), before)
 })
+
+test_that("dates written over a format millions of characters long read it once", {
+  path <- temp_copy(fixture("long-format.xlsx"))
+  took <- system.time(write_cells(path, "Births", A5 = as.Date("2024-01-01") + 0:199))[["elapsed"]]
+  # Read again for each date, the format took 4 seconds; read once, 0.1.
+  expect_lt(took, 2)
+  expect_identical(read_xlsx(path, header = FALSE, range = "A5:A6")[[1]], as.Date(c("2024-01-01", "2024-01-02")))
+})
