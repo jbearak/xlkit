@@ -1,6 +1,6 @@
 Package: xlkit
 Title: Read and Write Excel Workbooks, Naming Cells as Excel Shows Them
-Version: 0.1.1
+Version: 0.1.2
 Authors@R: person("Jonathan", "Bearak", role = c("aut", "cre"), email = "jbearak@guttmacher.org")
 Description: Reads .xlsx workbooks into tibbles, naming sheets, ranges
     and header rows as Excel shows them. Each column's type comes from
